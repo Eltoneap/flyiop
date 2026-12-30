@@ -764,6 +764,9 @@ class WeeklySummaryPerUserTest(unittest.TestCase):
              patch("main.date") as mock_date, \
              patch("main.send_message") as mock_send, \
              patch("main.get_weekend_leg_counts", return_value=counts) as mock_counts, \
+             patch("main.is_quiet_hour", return_value=False), \
+             patch("main.get_json_state", return_value={}), \
+             patch("main.set_json_state"), \
              patch("main.get_active_legs", return_value=[]), \
              patch("main.load_direct_grid", return_value=[]), \
              patch("main.build_weekly_weekend_summary",

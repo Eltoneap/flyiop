@@ -2605,3 +2605,9 @@ sobre domingo e segunda.
   de 24h, só pernas pendentes), com a data do voo, sem consulta nova. Perna sem
   preço assim fica fora. Implementado em 30/12/2026, primeiro envio ainda não
   verificado (segunda, 04/01/2027).
+- **Horário do resumo (30/12/2026, implementado; primeiro envio ainda não
+  verificado):** sai na primeira rodada de
+  segunda entre 6h e 22h de Brasília, uma vez só. O registro fica em `bot_state`,
+  chave `weekly_summary_state`, e é gravado antes do envio; se o Telegram falhar,
+  é desfeito e a próxima rodada de segunda tenta de novo. Substitui "o resumo de
+  segunda pode chegar de madrugada". Sem SQL.

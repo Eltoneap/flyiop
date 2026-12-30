@@ -693,6 +693,7 @@ def set_weekend_scrape_state(**fields) -> None:
 RADAR_ROUND_STATE_KEY = "radar_round_state"
 LIVE_QUERY_BUDGET_KEY = "live_query_budget"
 SERPAPI_STATE_KEY = "serpapi_state"
+WEEKLY_SUMMARY_STATE_KEY = "weekly_summary_state"  # {"sent_day": segunda do último resumo}
 
 
 def get_json_state(key: str) -> dict:

@@ -16,9 +16,11 @@ from supabase_client import (
     DEFAULT_SETTINGS,
     DEFAULT_SYSTEM_CONFIG,
     SOURCE_SERPAPI,
+    WEEKLY_SUMMARY_STATE_KEY,
     config_int,
     fli_is_on,
     get_all_settings,
+    get_json_state,
     get_last_alert,
     get_price_history,
     get_recent_run_outcomes,
@@ -32,6 +34,7 @@ from supabase_client import (
     insert_radar_precision_comparison,
     insert_run_log,
     insert_weekend_alert_log,
+    set_json_state,
     set_weekend_scrape_state,
     update_weekend_leg,
 )
@@ -498,6 +501,65 @@ def load_fresh_direct_leg_ids(legs: list[dict], today: str) -> set[str]:
     return {leg["id"] for leg in legs if cheapest_direct(leg, grid_by_key, today)}
 
 
+def weekly_summary_is_due(today: str, quiet: bool) -> bool:
+    """Segunda-feira em Brasília, fora do silêncio das 22h às 6h. Não depende da
+    rodada primária, que costuma ser de madrugada (30/12/2026)."""
+    return date.fromisoformat(today).weekday() == 0 and not quiet
+
+
+def send_weekly_summary(today: str, settings_by_user: dict[str, dict], buying_cutoff: str) -> bool:
+    """Resumo de segunda, uma vez só por segunda. Devolve False se algo falhou.
+    O envio é registrado ANTES de sair: sem registro não há envio, para nunca
+    repetir a cada rodada. Se o Telegram falhar, o registro é desfeito e a
+    próxima rodada de segunda tenta de novo."""
+    try:
+        previous = get_json_state(WEEKLY_SUMMARY_STATE_KEY)
+        if previous.get("sent_day") == today:
+            print("[resumo] o de hoje já saiu")
+            return True
+        # E7-7 (05/09/2026): contagem POR USUÁRIO — uma linha de progresso por
+        # pessoa, porque cada um compra a própria passagem (motivo completo em
+        # get_weekend_leg_counts, que faz UMA leitura e agrupa em memória).
+        per_user_counts = [
+            {"label": user_label(user_id, settings_by_user), "total": total, "purchased": purchased}
+            for user_id, (total, purchased) in get_weekend_leg_counts(buying_cutoff).items()
+        ]
+    except Exception:
+        print(f"[resumo] ERRO ao preparar — a próxima rodada de hoje tenta de novo:\n{traceback.format_exc()}")
+        return False
+
+    # O mesmo preço do site (30/12/2026): o que a SerpApi já gravou, sem
+    # consulta nova. Falha na leitura não derruba o resumo.
+    ok = True
+    try:
+        legs = pending_legs(get_active_legs(), buying_cutoff)
+        grid_by_key = _grid_index_with_swept_at(load_direct_grid(legs))
+        found = [cheapest_direct(leg, grid_by_key, today) for leg in legs]
+        prices = [price for price in found if price]
+    except Exception:
+        ok, prices = False, None
+        print(f"[resumo] ERRO ao ler os preços:\n{traceback.format_exc()}")
+    text = build_weekly_weekend_summary(prices, per_user_counts, buying_cutoff)
+
+    try:
+        set_json_state(WEEKLY_SUMMARY_STATE_KEY, {"sent_day": today})
+    except Exception:
+        print(f"[resumo] FALHA ao registrar — nada enviado:\n{traceback.format_exc()}")
+        return False
+    try:
+        send_message(text)
+    except Exception as error:
+        # Só o tipo: a mensagem do erro traz a URL com o token do bot.
+        print(f"[resumo] FALHA no Telegram ({type(error).__name__}) — a próxima rodada de hoje tenta de novo")
+        try:
+            set_json_state(WEEKLY_SUMMARY_STATE_KEY, previous)
+        except Exception:
+            print(f"[resumo] FALHA ao desfazer o registro — o de hoje não sairá de novo:\n{traceback.format_exc()}")
+        return False
+    print("[resumo] enviado")
+    return ok
+
+
 def main() -> None:
     # Parte 10 (28/07/2026): daily.yml roda até 3x/dia (janelas fixas em
     # cron), mas só a execução primária faz rotas flexíveis + cache
@@ -612,6 +674,7 @@ def main() -> None:
     direct_items: list[dict] = []
     window_items: list[dict] = []
     quiet = is_quiet_hour()
+    summary_due = weekly_summary_is_due(today, quiet)
     if system_config.get("price_source") == SOURCE_SERPAPI:
         try:
             active_legs = get_active_legs()
@@ -737,7 +800,7 @@ def main() -> None:
         had_error = True
 
     if not routes and not weekend_reports and not unconfirmed and not direct_items \
-            and not window_items and not had_error:
+            and not window_items and not summary_due and not had_error:
         print("Nenhuma rota nem perna de fim de semana cadastrada.")
         return
 
@@ -806,8 +869,7 @@ def main() -> None:
     # Pernas de fim de semana: notificação sempre imediata quando bate teto ou
     # oportunidade, em toda execução (é o próprio ponto de rodar mais vezes
     # por dia) — independe do notification_mode das rotas flexíveis e de
-    # primary_run. Resumo semanal curado só às segundas-feiras, só na
-    # execução primária (senão mandaria 3x no mesmo dia).
+    # primary_run. O resumo semanal tem controle próprio (send_weekly_summary).
     # Voo direto primeiro: quem recebeu este não recebe, na mesma rodada, o
     # alerta da Travelpayouts para a mesma perna.
     direct_alerted, direct_failed = send_direct_alerts(direct_items, settings_cache)
@@ -880,31 +942,8 @@ def main() -> None:
     if send_unconfirmed_alerts(unconfirmed, system_config, settings_cache):
         had_error = True
 
-    if primary_run and date.fromisoformat(today).weekday() == 0:  # segunda-feira, em Brasília
-        # E7-7 (05/09/2026): contagem POR USUÁRIO — uma linha de progresso por
-        # pessoa no resumo, porque cada um compra a própria passagem (motivo
-        # completo em get_weekend_leg_counts). O leque NÃO abre em consulta:
-        # get_weekend_leg_counts continua fazendo UMA leitura de
-        # weekend_leg_effective e agrupando em memória, e o laço abaixo só
-        # resolve rótulo a partir do settings_cache já carregado no início da
-        # execução — nenhuma consulta nova por usuário, nada do caminho de
-        # scraping tocado (garantia central da Fatia D4).
-        per_user_counts = [
-            {"label": user_label(user_id, settings_cache), "total": total, "purchased": purchased}
-            for user_id, (total, purchased) in get_weekend_leg_counts(buying_cutoff).items()
-        ]
-        # O mesmo preço do site (30/12/2026): o que a SerpApi já gravou, sem
-        # consulta nova. Falha na leitura não derruba o resumo.
-        try:
-            summary_legs = pending_legs(get_active_legs(), buying_cutoff)
-            summary_grid = _grid_index_with_swept_at(load_direct_grid(summary_legs))
-            found = [cheapest_direct(leg, summary_grid, today) for leg in summary_legs]
-            summary_prices = [price for price in found if price]
-        except Exception:
-            had_error = True
-            summary_prices = None
-            print(f"[resumo] ERRO ao ler os preços:\n{traceback.format_exc()}")
-        send_message(build_weekly_weekend_summary(summary_prices, per_user_counts, buying_cutoff))
+    if summary_due and not send_weekly_summary(today, settings_cache, buying_cutoff):
+        had_error = True
 
     if had_error:
         sys.exit(1)

@@ -746,8 +746,37 @@ class MondaySummaryTest(unittest.TestCase):
 
     MONDAY = "2027-01-04"
 
-    def summary(self, rows, legs, read_error=None, sweep_hours_ago=1):
-        """Roda o main.py numa segunda; devolve a mensagem do resumo."""
+    def setUp(self):
+        self.state = {}  # bot_state: sobrevive de uma rodada para a outra
+        self.failed = None
+
+    def summary(self, rows, legs, **options):
+        text, = self.round(rows, legs, **options)
+        self.assertNotIn("111", text)
+        self.assertIn("Elton: 43 de 90 pernas compradas", text)
+        return text
+
+    def round(self, rows=(), legs=(OUT,), read_error=None, sweep_hours_ago=1, day=MONDAY, quiet=False,
+              first_of_day=True, telegram_error=None, save_error=None, state_error=None, counts_error=None):
+        """Uma rodada inteira do main.py; devolve as mensagens que saíram."""
+        def save(key, value):
+            if save_error:
+                raise save_error
+            self.state[key] = copy.deepcopy(value)
+
+        def load(key):
+            if state_error:
+                raise state_error
+            return copy.deepcopy(self.state.get(key, {}))
+
+        sent = []
+
+        def send(text):
+            if telegram_error:
+                raise telegram_error
+            sent.append(text)
+
+        scrape_state = MainFlowTest.STATE | {"last_primary_run_date": None if first_of_day else day}
         now = datetime.now(timezone.utc)
         seen = now - timedelta(hours=sweep_hours_ago)
         table = [grid_row(*r[:4], seen=seen) | {"source": r[4] if len(r) > 4 else "serpapi"} for r in rows]
@@ -763,31 +792,31 @@ class MondaySummaryTest(unittest.TestCase):
                  "direction": "outbound", "outbound_date": OUT["outbound_date"], "per_user": []}
         network = FakeNetwork(response({}))
         with network.patched(), \
-             patch("main.is_quiet_hour", return_value=True), \
+             patch("main.is_quiet_hour", return_value=quiet), \
              patch("main.get_routes", return_value=[]), \
              patch("main.get_all_settings", return_value=[{"user_id": "user-a", "display_name": "Elton"}]), \
              patch("main.get_system_config", return_value=dict(CONFIG)), \
-             patch("main.current_brt_date", return_value=self.MONDAY), \
-             patch("main.get_weekend_scrape_state", return_value=dict(MainFlowTest.STATE)), \
+             patch("main.current_brt_date", return_value=day), \
+             patch("main.get_weekend_scrape_state", return_value=scrape_state), \
              patch("main.set_weekend_scrape_state"), \
              patch("main.LEG_LOAD_DIAGNOSTICS", {"degraded_no_settings": False}), \
              patch("main.process_all_weekend_legs", return_value=[cache]), \
-             patch("main.get_active_legs", return_value=legs), \
+             patch("main.get_active_legs", return_value=list(legs)), \
              patch("main.update_weekend_leg"), \
-             patch("main.get_weekend_leg_counts", return_value={"user-a": (90, 43)}), \
+             patch("main.get_weekend_leg_counts", side_effect=counts_error, return_value={"user-a": (90, 43)}), \
+             patch.multiple("main", get_json_state=load, set_json_state=save, send_message=send,
+                            window_notice_items=lambda *_a, **_k: [],
+                            direct_alert_items=lambda *_a, **_k: []), \
              patch("serpapi_check.get_weekend_radar_grid_for_dates", side_effect=read_grid), \
-             patch("main.send_message") as send, \
-             contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stdout(io.StringIO()) as log:
             try:
                 main.main()
                 self.failed = False
             except SystemExit:
                 self.failed = True
         self.assertEqual(network.queries, [])
-        text, = [c.args[0] for c in send.call_args_list]
-        self.assertNotIn("111", text)
-        self.assertIn("Elton: 43 de 90 pernas compradas", text)
-        return text
+        self.log = log.getvalue()
+        return sent
 
     def test_site_price_only_for_pending_legs(self):
         before_cutoff, = [leg for leg in weekend_legs(date(2027, 1, 22), date(2027, 1, 22)) if leg["direction"] == "outbound"]
@@ -805,11 +834,58 @@ class MondaySummaryTest(unittest.TestCase):
     def test_price_with_24h_or_more_is_out(self):
         rows = [("GIG", "BSB", "2027-07-02", 361)]
         self.assertIn("361", self.summary(rows, [OUT], sweep_hours_ago=23.9))
+        self.state = {}  # outra segunda
         self.assertIn("Nenhuma perna pendente com preço", self.summary(rows, [OUT], sweep_hours_ago=24.1))
 
     def test_failed_read_still_sends_the_progress_and_marks_the_run(self):
         self.assertIn("Não foi possível ler os preços", self.summary([], [OUT], read_error=RuntimeError("500")))
         self.assertTrue(self.failed)
+
+    # --- Horário e envio único (30/12/2026) --------------------------------
+
+    def test_due_only_on_monday_between_6h_and_22h_in_brasilia(self):
+        for utc, due in (("2027-01-04T02:59", False),   # domingo 23h59
+                         ("2027-01-04T03:23", False),   # segunda 0h23
+                         ("2027-01-04T08:59", False),   # segunda 5h59
+                         ("2027-01-04T09:00", True),    # segunda 6h
+                         ("2027-01-05T00:59", True),    # segunda 21h59
+                         ("2027-01-05T01:00", False),   # segunda 22h
+                         ("2027-01-05T12:00", False)):  # terça 9h
+            now = datetime.fromisoformat(utc + "+00:00")
+            today = (now - timedelta(hours=3)).date().isoformat()
+            with self.subTest(utc):
+                self.assertEqual(main.weekly_summary_is_due(today, main.is_quiet_hour(now)), due)
+
+    def test_night_round_sends_nothing_and_the_morning_one_sends_once(self):
+        self.assertEqual(self.round(quiet=True), [])
+        self.assertEqual(self.state, {})
+        self.assertEqual(len(self.round(first_of_day=False)), 1)
+        self.assertEqual(self.round(first_of_day=False), [])
+        self.assertFalse(self.failed)
+
+    def test_late_first_round_still_sends_and_next_monday_sends_again(self):
+        self.assertEqual(len(self.round()), 1)
+        self.assertEqual(self.round(day="2027-01-05"), [])
+        self.assertEqual(len(self.round(day="2027-01-11")), 1)
+
+    def test_telegram_failure_is_retried_in_the_next_round(self):
+        self.state = {"weekly_summary_state": {"sent_day": "2026-12-28"}}
+        error = RuntimeError("https://api.telegram.org/botSEGREDO/sendMessage")
+        self.assertEqual(self.round(telegram_error=error), [])
+        self.assertTrue(self.failed)
+        self.assertNotIn("SEGREDO", self.log)
+        self.assertEqual(self.state["weekly_summary_state"], {"sent_day": "2026-12-28"})
+        self.assertEqual(len(self.round(first_of_day=False)), 1)
+        self.assertEqual(self.round(first_of_day=False), [])
+
+    def test_no_record_no_message_and_the_next_round_tries_again(self):
+        for failure in ("save_error", "state_error", "counts_error"):
+            with self.subTest(failure):
+                self.state = {}
+                self.assertEqual(self.round(**{failure: RuntimeError("500")}), [])
+                self.assertTrue(self.failed)
+                self.assertEqual(self.state, {})
+                self.assertEqual(len(self.round(first_of_day=False)), 1)
 
 
 class LatestSweepTest(unittest.TestCase):
