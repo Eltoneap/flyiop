@@ -8,8 +8,8 @@
 > preço de menos de 24h, 0 com menos de 48h. Onde o texto abaixo descrever o
 > radar ou o lote de outro jeito, vale o `PLANO-ATIVO.md`. Fase 2 (janela
 > ideal) precisa estar no ar antes de 23/01/2027.
-> **SerpApi como fonte principal (30/12/2026): aprovada, SQL rodado, primeiro
-> run ainda não verificado.** O `fli` da Fase 1 vira reserva manual
+> **SerpApi como fonte principal: confirmada em produção em 30/12/2026** (36 de
+> 36 pernas com preço, alerta recebido). O `fli` da Fase 1 vira reserva manual
 > (`price_source`). Detalhe no `PLANO-ATIVO.md`, "Nova fonte principal: SerpApi".
 > Sessão anterior: Claude Code (23/11/2026) — alarme de robô parado
 > (Healthchecks.io, item 6 da fila) implementado como último step do

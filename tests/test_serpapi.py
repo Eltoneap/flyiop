@@ -501,7 +501,7 @@ class MainFlowTest(unittest.TestCase):
              "last_change_reason": None, "last_primary_run_date": None,
              "last_batch_run_date": None, "batches_run_today": 0}
 
-    def run_main(self, cache_reports=(), grid_error=None):
+    def run_main(self, cache_reports=(), grid_error=None, real_fresh=False):
         now = datetime.now(timezone.utc)
         grid = [grid_row("GIG", "BSB", "2027-07-02", 250, seen=now), grid_row("BSB", "GIG", "2027-07-05", 240, seen=now),
                 grid_row("BSB", "GIG", "2027-07-04", 400, seen=now)]
@@ -515,7 +515,8 @@ class MainFlowTest(unittest.TestCase):
              patch("main.LEG_LOAD_DIAGNOSTICS", {"degraded_no_settings": False}), \
              patch("main.process_all_weekend_legs", return_value=list(cache_reports)), \
              patch("main.get_active_legs", return_value=[OUT, BACK]), \
-             patch("main.load_direct_grid", side_effect=grid_error, return_value=grid), \
+             patch("main.load_direct_grid", side_effect=serpapi_check.load_direct_grid if real_fresh else grid_error,
+                   return_value=grid), \
              patch("serpapi_check.get_last_weekend_leg_alert", return_value=None), \
              patch("serpapi_check.get_weekend_leg_price_history", return_value=[]), \
              patch("main.update_weekend_leg") as self.update, \
@@ -543,11 +544,39 @@ class MainFlowTest(unittest.TestCase):
         for call in self.update.call_args_list:
             self.assertEqual(set(call.kwargs), {"radar_price", "radar_price_at", "radar_airport"})
 
-    def test_travelpayouts_alert_for_the_same_leg_is_not_sent_too(self):
+    def travelpayouts(self, fresh=(), transfers=0, fresh_error=None):
+        """Só a Travelpayouts tem alerta; `fresh` é a grade da SerpApi de 24h."""
         report = {"leg": OUT, "status": "ok", "source": "cache", "should_alert": True, "price": 260.0,
-                  "degraded_alert": None, "per_user": [{"user_id": "user-a", "should_alert": True}]}
-        self.run_main([report])
+                  "transfers": transfers, "degraded_alert": None, "direction": "outbound",
+                  "outbound_date": OUT["outbound_date"], "date": OUT["outbound_date"], "airport": "GIG",
+                  "per_user": [{"user_id": "user-a", "should_alert": True, "ceiling": 300.0, "reason": "",
+                                "is_ceiling_hit": True, "is_opportunity_hit": False}]}
+        with patch("main.direct_alert_items", return_value=[]), \
+             patch("serpapi_check.get_weekend_radar_grid_for_dates", side_effect=fresh_error,
+                   return_value=list(fresh)) as read:
+            self.run_main([report], real_fresh=True)
+        return read
+
+    def test_travelpayouts_alerts_only_nonstop(self):
+        self.travelpayouts(transfers=0)
         self.send.assert_called_once()
+        for transfers in (1, 2, None):
+            with self.subTest(transfers):
+                self.travelpayouts(transfers=transfers)
+                self.send.assert_not_called()
+                self.log.assert_not_called()
+
+    def test_travelpayouts_never_passes_a_serpapi_price_under_24h(self):
+        # Mesmo com a SerpApi acima do teto: o preço dela é o que vale.
+        read = self.travelpayouts(fresh=[grid_row("SDU", "BSB", "2027-07-02", 900)])
+        self.send.assert_not_called()
+        since = datetime.fromisoformat(read.call_args.args[1])
+        self.assertAlmostEqual((datetime.now(timezone.utc) - since).total_seconds(), 24 * 3600, delta=60)
+
+    def test_travelpayouts_is_held_when_the_serpapi_price_cannot_be_read(self):
+        with self.assertRaises(SystemExit), patch("builtins.print"):
+            self.travelpayouts(fresh_error=RuntimeError("500"))
+        self.send.assert_not_called()
 
     def test_failure_is_visible_and_sends_nothing(self):
         with self.assertRaises(SystemExit), patch("builtins.print"):

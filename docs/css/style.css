@@ -739,18 +739,9 @@ ul.suggestions li:hover {
   min-width: 0;
 }
 
-.leg-price--above { color: var(--muted); }
+.leg-price--above { color: var(--text); }
 .leg-price--below { color: var(--good); }
-.leg-price--none { font-size: 13px; font-weight: 600; color: var(--muted); }
 .leg-price--paid { color: var(--bought); font-size: 16px; }
-
-.leg-price-live {
-  display: block;
-  color: var(--muted);
-  font-weight: 500;
-  font-size: 11px;
-  text-decoration: line-through;
-}
 
 .leg-price-note {
   display: block;
@@ -762,31 +753,52 @@ ul.suggestions li:hover {
   margin-top: 2px;
 }
 
-/* Radar de calendário, Fatia 2 (04/09/2026) — o número principal pode ser
-   preço não confirmado (radar_price); precisa ser identificável a olho nu,
-   sem depender de memória (pedido do usuário). */
-.leg-unconfirmed {
-  display: inline-block;
-  font-size: 9.5px;
-  font-weight: 700;
-  color: var(--warn);
-  background: var(--warn-bg);
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
+/* Aviso único de situação da perna (30/12/2026), logo abaixo do título. O texto
+   sempre aparece: a cor nunca é o único sinal. */
+.leg-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  border-left: 3px solid var(--border);
   border-radius: 4px;
-  padding: 1px 5px;
-  margin-left: 4px;
-  vertical-align: middle;
+  padding: 5px 9px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  background: var(--neutral-bg);
+  color: var(--muted);
 }
 
-/* O preço confirmado nunca some da tela quando o radar assume a frente —
-   fica visível aqui, discreto, com a própria idade. */
-.leg-price-secondary {
-  display: block;
-  font-size: 10.5px;
-  font-weight: 500;
+.leg-status--fresh { background: var(--good-bg); border-color: var(--good); }
+.leg-status--old { background: var(--amber-bg); border-color: var(--amber); }
+.leg-status--fresh strong,
+.leg-status--old strong { color: var(--text); }
+
+.leg-day {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-bottom: 8px;
+}
+
+.leg-day-label {
+  min-width: 60px;
+  font-size: 12.5px;
   color: var(--muted);
-  margin-top: 2px;
+}
+
+.leg-airport { font-size: 12px; color: var(--muted); }
+.leg-day-label .leg-airport { display: block; font-size: 11px; }
+.leg-day .leg-price { text-align: left; white-space: nowrap; }
+.leg-day .leg-buy-link { margin: 0 0 0 auto; white-space: nowrap; }
+.leg-price--best { font-size: 20px; font-weight: 700; }
+.leg-price--other { font-size: 14px; color: var(--muted); }
+.leg-price--old { color: var(--muted); opacity: 0.75; }
+
+.last-search {
+  margin: -8px 0 18px;
+  font-size: 13.5px;
+  color: var(--muted);
 }
 
 .leg-row.is-bought {
@@ -804,20 +816,6 @@ ul.suggestions li:hover {
   bottom: 0;
   width: 3px;
   background: var(--bought);
-}
-
-.leg-row-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
-}
-
-.leg-updated {
-  font-size: 11px;
-  color: var(--muted);
 }
 
 .leg-row-controls {
@@ -990,7 +988,8 @@ button.small.dirty {
 .btn-ceiling-reset:hover { color: var(--text); }
 
 .leg-row.is-dismissed .leg-row-main,
-.leg-row.is-dismissed .leg-row-meta { opacity: 0.55; }
+.leg-row.is-dismissed .leg-status,
+.leg-row.is-dismissed .leg-day { opacity: 0.55; }
 
 .count-part { color: var(--amber); }
 .count-done { color: var(--good); }

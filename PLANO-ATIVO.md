@@ -2497,7 +2497,10 @@ rodadas agendadas.
 `dashboard.js:99/661`, `main.py` (`_target_months`, `_days_ahead`) e
 `bot_commands.py:27`.
 
-### Nova fonte principal: SerpApi — implementada em 30/12/2026, verificação em produção pendente
+### Nova fonte principal: SerpApi — ✅ confirmada em produção (30/12/2026)
+
+**Confirmado pelo Elton em 30/12/2026:** 36 de 36 pernas com preço e alerta
+recebido no Telegram.
 
 **Autorizada pelo Elton em 30/12/2026.** Engine `google_flights_calendar`.
 Substitui o radar, a confirmação e o lote do `fli` (Fase 1 acima), que ficam de
@@ -2527,19 +2530,30 @@ citava "a partir de R$ 308" (diferença não explicada).
 - **Chave:** só no secret `SERPAPI_API_KEY`, entregue a um único passo do
   `daily.yml`. Os erros da `requests` trazem a URL com a chave; nenhum sai de
   `serpapi_client.py`. Coberto por teste.
-- **Tela Compras:** mostra o preço direto do dia que ela já exibe na volta
-  (domingo ou segunda), ainda com o selo "não confirmado". O dia mais barato só
-  aparece no alerta. Site e Travelpayouts ficam como estão (decisão do Elton).
-- **Para depois:** mostrar no site a volta mais barata entre domingo e segunda.
-  Exige coluna nova e ajuste na tela.
-- **Fica defasado:** Dashboard, "Consulta de preço ao vivo: ativa" descreve o
-  lote do `fli`.
-
 **SQL:** `sql/serpapi_fonte.sql` rodado e conferido pelo Elton em 30/12/2026
-("serpapi, 0, 0, 0, true, true"). **Verificação pendente:** primeiro run, que o
-Elton dispara à mão. **Testes:** suíte com
+("serpapi, 0, 0, 0, true, true"). **Testes:** suíte com
 484 aprovados e 9 pulados, também com a rede bloqueada; SQL e rollback num
 Postgres 16 local descartável. Nenhuma consulta real foi feita pelo código.
+
+### Site com o preço novo — implementado em 30/12/2026, aguardando SQL, commit e conferência no site
+
+- **Um preço atual por perna** (`docs/js/leg-price.js`), usado em número, cor,
+  selo, filtros e Dashboard: SerpApi com menos de 24h, senão o mais recente de
+  qualquer fonte.
+- **Um só aviso por perna,** abaixo do título: "Atualizado hoje, HH:MM"
+  (SerpApi com menos de 24h), "Preço de X dias atrás" com "Confira no site antes
+  de decidir", ou "Ainda sem preço". Preço de hoje que não é da SerpApi (caso das
+  pernas antes de 29/01/2027) aparece como "Preço de hoje, de outra fonte".
+- **Volta:** domingo e segunda, cada um com preço e link; o mais barato vale para
+  teto, cor e filtros. Dia com preço de outra idade fica "sem preço recente", para
+  nunca haver duas idades na mesma perna.
+- **Além de 305 dias:** "Disponível a partir de DD/MM", sem número.
+- **Comprada:** só o valor pago.
+- **Saúde do sistema:** última busca da SerpApi e consultas do mês; saiu o que
+  era só do `fli`.
+- **Travelpayouts:** prefere voo direto; com escala, grava preço mas não alerta. E
+  não alerta perna com preço da SerpApi de menos de 24h.
+- **SQL:** `sql/site_preco_novo_e_janela.sql`, com o rollback comentado no fim.
 
 ### Fase 2 — janela ideal de compra (NÃO iniciada)
 

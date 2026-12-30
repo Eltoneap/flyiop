@@ -145,6 +145,12 @@ class MatchLegEntriesTest(unittest.TestCase):
         result = weekends.match_leg_entries(entries, "2026-09-04")
         self.assertEqual(result["price"], 300.0)
 
+    def test_nonstop_is_preferred_and_stops_only_fill_the_gap(self):
+        entries = [entry(200.0, "2026-09-04", transfers=1), entry(300.0, "2026-09-04"),
+                   entry(100.0, "2026-09-04", transfers=None)]
+        self.assertEqual(weekends.match_leg_entries(entries, "2026-09-04")["price"], 300.0)
+        self.assertEqual(weekends.match_leg_entries(entries[:1], "2026-09-04")["price"], 200.0)
+
 
 def state_rows(*leg_ids, user_id="user-a", ceiling=250, status="monitoring") -> list[dict]:
     """Linhas de weekend_leg_effective (uma por perna × usuário) como o robô as
@@ -367,6 +373,13 @@ class ProcessWeekendLegTest(unittest.TestCase):
         tem exatamente 1 entrada."""
         self.assertEqual(len(report["per_user"]), 1)
         return report["per_user"][0]
+
+    def test_nonstop_from_the_other_airport_beats_a_cheaper_stop(self):
+        report, *_ = self.run_process({
+            ("2026-09", "GIG", "outbound"): [entry(200.0, "2026-09-04", transfers=1)],
+            ("2026-09", "SDU", "outbound"): [entry(280.0, "2026-09-04")],
+        })
+        self.assertEqual((report["price"], report["airport"], report["transfers"]), (280.0, "SDU", 0))
 
     def test_outbound_cheapest_airport_wins(self):
         month_cache = {

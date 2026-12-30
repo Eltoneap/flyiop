@@ -56,6 +56,7 @@ from live_check import (
     run_daily_batch,
 )
 from radar_check import (
+    _grid_index_with_swept_at,
     build_precision_comparison_row,
     load_radar_candidates,
     load_radar_grid_for_legs,
@@ -72,7 +73,7 @@ from scrape_schedule import (
     record_primary_run,
     should_run_live_batch,
 )
-from serpapi_check import direct_alert_items, load_direct_grid
+from serpapi_check import FRESH_HOURS, cheapest_direct, direct_alert_items, load_direct_grid
 from travelpayouts_client import get_prices_for_dates
 from weekends import (
     LEG_LOAD_DIAGNOSTICS,
@@ -477,6 +478,20 @@ def send_direct_alerts(items: list[dict], settings_by_user: dict[str, dict]) -> 
     return alerted, failed
 
 
+def travelpayouts_may_alert(report: dict, fresh_direct_leg_ids: set[str]) -> bool:
+    """Travelpayouts só alerta voo direto, e nunca passa na frente de preço da
+    SerpApi com menos de 24h (30/12/2026). Escala não informada conta como
+    escala. As outras fontes não passam por esta regra."""
+    if report.get("source") != "cache":
+        return True
+    return report.get("transfers") == 0 and report["leg"]["id"] not in fresh_direct_leg_ids
+
+
+def load_fresh_direct_leg_ids(legs: list[dict], today: str) -> set[str]:
+    grid_by_key = _grid_index_with_swept_at(load_direct_grid(legs, hours=FRESH_HOURS))
+    return {leg["id"] for leg in legs if cheapest_direct(leg, grid_by_key, today)}
+
+
 def main() -> None:
     # Parte 10 (28/07/2026): daily.yml roda até 3x/dia (janelas fixas em
     # cron), mas só a execução primária faz rotas flexíveis + cache
@@ -772,8 +787,23 @@ def main() -> None:
     direct_alerted, direct_failed = send_direct_alerts(direct_items, settings_cache)
     had_error = had_error or direct_failed
 
-    for wr in weekend_reports:
-        if wr["status"] != "ok" or not wr["should_alert"]:
+    to_alert = [wr for wr in weekend_reports if wr["status"] == "ok" and wr["should_alert"]]
+    cache_legs = [wr["leg"] for wr in to_alert if wr.get("source") == "cache" and wr.get("transfers") == 0]
+    if cache_legs:
+        try:
+            fresh_direct_leg_ids = load_fresh_direct_leg_ids(cache_legs, today)
+        except Exception:
+            # Sem saber se a SerpApi tem preço novo, a Travelpayouts não alerta.
+            had_error = True
+            fresh_direct_leg_ids = {leg["id"] for leg in cache_legs}
+            print(f"[main] ERRO ao ler preços da SerpApi — alerta da Travelpayouts segurado:\n{traceback.format_exc()}")
+    else:
+        fresh_direct_leg_ids = set()
+
+    for wr in to_alert:
+        if not travelpayouts_may_alert(wr, fresh_direct_leg_ids):
+            print(f"[perna {wr['leg']['id']}] alerta da Travelpayouts segurado: "
+                  "com escala, ou a SerpApi tem preço de menos de 24h")
             continue
         comparison = build_package_comparison(wr, system_config)
 

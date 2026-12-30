@@ -142,12 +142,19 @@ def fetch_leg_month_entries(month: str, airport: str, direction: str) -> list[di
     return get_prices_for_dates(origin, destination, CURRENCY, departure_at=month, one_way=True, limit=MONTH_QUERY_LIMIT)
 
 
+def _nonstop_then_price(entry: dict) -> tuple[bool, float]:
+    """Voo direto tem preferência (30/12/2026): só na falta dele fica o mais
+    barato com escala, que grava preço mas não alerta
+    (main.travelpayouts_may_alert)."""
+    return entry.get("transfers") != 0, float(entry["price"])
+
+
 def match_leg_entries(entries: list[dict], target_date: str) -> dict | None:
-    """Entre as entradas do mês, a mais barata cuja data de partida bate
+    """Entre as entradas do mês, a mais barata (direta, se houver) cuja data de partida bate
     EXATAMENTE com a perna. Sem tolerância de data — match exato ou nada.
     One-way: a data relevante é sempre departure_at (não há return_at)."""
     matches = [e for e in entries if (e.get("departure_at") or "")[:10] == target_date]
-    return cheapest_entry(matches)
+    return min(matches, key=_nonstop_then_price, default=None)
 
 
 def leg_expiry_date(leg: dict) -> str:
@@ -666,7 +673,7 @@ def process_weekend_leg(leg: dict, system_settings: dict, settings_by_user: dict
         insert_weekend_leg_run_log(leg_id, "no_data")
         return {"leg": leg, "status": "no_data"}
 
-    airport, variant, _matched_date, best = min(found, key=lambda f: float(f[3]["price"]))
+    airport, variant, _matched_date, best = min(found, key=lambda f: _nonstop_then_price(f[3]))
     price = float(best["price"])
     transfers = best.get("transfers")
 

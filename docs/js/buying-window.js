@@ -50,7 +50,7 @@ export function dynamicAdvice(history) {
   if (!best || totalPoints < 5) return null;
 
   return {
-    text: `Com base no seu histórico (${totalPoints} buscas): preços mais baixos costumam aparecer com ${bucketLabel(best.bucket)} de antecedência (média ${best.avg.toFixed(2)}).`,
+    text: `Com base no seu histórico (${totalPoints} buscas): preços mais baixos costumam aparecer com ${bucketLabel(best.bucket)} de antecedência (média R$ ${best.avg.toFixed(2).replace('.', ',')}).`,
   };
 }
 

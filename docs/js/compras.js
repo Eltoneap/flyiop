@@ -2,6 +2,9 @@ import { supabase } from './supabase-client.js';
 import { requireAuth, wireLogout } from './auth-guard.js';
 import { weekendTags } from './holidays.js';
 import { isWeekendPast, legTravelDate, todaySaoPaulo } from './weekend-dates.js';
+import {
+  attachPrices, formatBrl, isBelowCeiling, loadPriceGrid, loadSearchState, updatedCounts,
+} from './leg-price.js';
 
 const VALID_FILTERS = ['todas', 'abaixo-do-teto', 'sem-preco', 'feriado-alta-temporada', 'proximos-60-dias'];
 const URGENCY_WINDOW_DAYS = 60;
@@ -12,6 +15,7 @@ let allWeekends = [];
 let currentTab = 'active';
 let currentFilter = 'todas';
 let currentUserId = null;
+let searchState = null; // última busca da SerpApi (bot_state)
 let showPast = false; // "Mostrar passados" — desligado a cada carga, sem persistência
 
 // "Hoje" da página, no fuso de São Paulo. `?hoje=AAAA-MM-DD` só vale em
@@ -76,9 +80,9 @@ function legLabel(leg, weekend) {
     const date = legTravelDate(leg, weekend);
     return { title: `Volta (${weekdayShortPt(date)})`, date };
   }
-  if (leg.current_variant === 'sunday') return { title: 'Volta (dom)', date: weekend.return_sunday };
-  if (leg.current_variant === 'monday') return { title: 'Volta (seg)', date: weekend.return_monday };
-  return { title: 'Volta (dom/seg)', date: null }; // ainda não sabemos qual variante é mais barata
+  // A data de cada dia aparece na linha do próprio preço; `date` (a mais barata)
+  // só pré-preenche a confirmação de compra.
+  return { title: 'Volta (dom ou seg)', date: null, suggestedDate: leg.price.best?.date ?? null };
 }
 
 async function updateLegState(legId, fields) {
@@ -143,14 +147,6 @@ function formatSharedFlight(row) {
   return `👥 ${label} já comprou · ${bits.join(' · ')}`;
 }
 
-function formatLastCheck(iso) {
-  if (!iso) return 'nunca verificado';
-  const diffHours = (Date.now() - new Date(iso).getTime()) / 3600000;
-  if (diffHours < 24) return `há ${Math.max(1, Math.round(diffHours))}h`;
-  const diffDays = Math.round(diffHours / 24);
-  return `há ${diffDays} dia${diffDays === 1 ? '' : 's'}`;
-}
-
 // Mesma lógica de src/links.py:google_flights_link, adaptada pra one-way
 // (as pernas de fim de semana são buscadas separadas, nunca ida-e-volta).
 // "one way" no texto é obrigatório: sem isso o Google Flights assume
@@ -161,153 +157,72 @@ function googleFlightsLink(origin, destination, isoDate) {
   return `https://www.google.com/travel/flights?q=${encodeURIComponent(query)}&hl=pt-BR&gl=BR`;
 }
 
-function legPurchaseLink(leg, weekend) {
-  const airport = leg.current_airport || 'GIG'; // GIG é o hub padrão até a primeira checagem real
-  if (leg.direction === 'outbound') {
-    return googleFlightsLink(airport, 'BSB', weekend.outbound_date);
-  }
-  const returnDate = leg.current_variant === 'monday' ? weekend.return_monday : weekend.return_sunday;
-  return googleFlightsLink('BSB', airport, returnDate);
+function legDayLink(leg, date, airport) {
+  return leg.direction === 'outbound'
+    ? googleFlightsLink(airport, 'BSB', date) : googleFlightsLink('BSB', airport, date);
 }
 
-// Estado do preço vs. teto, só faz sentido pra pernas em monitoramento —
-// pernas compradas têm sua própria exibição (ver isPurchased abaixo).
-function legPriceState(leg) {
-  if (leg.current_price == null) return 'none';
-  const ceiling = Number(leg.price_ceiling);
-  return Number(leg.current_price) <= ceiling ? 'below' : 'above';
-}
-
-function legStatusBadge(leg, priceState) {
+function legStatusBadge(leg) {
   if (leg.status === 'purchased') return { cls: 'bought', text: '✓ Comprada' };
   if (leg.status === 'dismissed') return { cls: 'neutral', text: 'Não preciso' };
+  const { best, status } = leg.price;
+  if (!best) return { cls: 'neutral', text: 'Monitorando' };
   const ceiling = Number(leg.price_ceiling);
-  if (priceState === 'below') {
-    const diff = Math.round(ceiling - Number(leg.current_price));
-    return { cls: 'deal', text: `↓ R$ ${diff} abaixo do teto` };
+  if (isBelowCeiling(leg)) {
+    const diff = Math.round(ceiling - best.price);
+    // Preço de mais de 24h não ganha o verde de "compre".
+    return { cls: status.kind === 'fresh' ? 'deal' : 'neutral', text: diff ? `↓ R$ ${diff} abaixo do teto` : 'No teto' };
   }
-  if (priceState === 'above') {
-    const pct = Math.round(((Number(leg.current_price) - ceiling) / ceiling) * 100);
-    return { cls: 'neutral', text: `Monitorando · ${pct}% acima do teto` };
-  }
-  return { cls: 'neutral', text: 'Monitorando · ainda sem preço' };
+  const pct = Math.round(((best.price - ceiling) / ceiling) * 100);
+  return { cls: 'neutral', text: `Monitorando · ${pct}% acima do teto` };
 }
 
-// Fallback de frescor (revisão do usuário, 04/09/2026): current_price_at
-// nasce NULL em toda perna já existente antes desta fatia, e nunca é
-// preenchido nas ~44 pernas além do alcance da fonte (305 dias — a
-// correção de 01/09 as tirou do lote, e o radar nunca as alcança) — sem
-// fallback, o rótulo "atualizado" ficaria vazio nelas pra sempre, mesmo já
-// tendo sido verificadas antes. Quando o timestamp do preço que está
-// sendo exibido não existe, cai pra last_live_check_at (idade da última
-// TENTATIVA, sucesso ou falha — não a do preço) — e sinaliza isso via
-// `verificationOnly`, pra renderLegRow trocar o rótulo de "atualizado"
-// pra "verificado" em vez de fingir que é a idade do preço.
-function priceAge(priceAt, leg) {
-  if (priceAt != null) return { at: priceAt, verificationOnly: false };
-  if (leg.last_live_check_at != null) return { at: leg.last_live_check_at, verificationOnly: true };
-  return { at: null, verificationOnly: false };
-}
+// Título, um único aviso de situação e o preço (30/12/2026). Na volta, uma
+// linha por dia, o mais barato em destaque. Comprada: só o valor pago.
+function legPriceHtml(leg) {
+  if (leg.status === 'purchased') {
+    const paid = leg.paid_price != null
+      ? `${formatBrl(leg.paid_price)}<small class="leg-price-note">você pagou</small>`
+      : '<small class="leg-price-note">valor não informado</small>';
+    return `<div class="leg-day"><span class="leg-price leg-price--paid">${paid}</span></div>`;
+  }
 
-// Radar de calendário, Fatia 2 (04/09/2026) — número principal da perna é o
-// preço MAIS RECENTE entre radar_price (não confirmado, weekend_legs.
-// radar_price/radar_price_at, gravado pra TODA perna dentro do alcance) e
-// current_price (confirmado por SearchFlights/Travelpayouts, current_price_at).
-// legPriceState/legStatusBadge (acima) e o filtro isBelowCeiling (abaixo)
-// continuam lendo SÓ current_price de propósito — o selo de ação e o filtro
-// "abaixo do teto" nunca consideram preço do radar (decisão do usuário,
-// 04/09/2026: preço do radar aparece como número + rótulo, nunca como sinal
-// de ação). Sem confirmado nem radar: null (renderLegRow mostra "sem preço").
-function displayedLegPrice(leg) {
-  const hasConfirmed = leg.current_price != null;
-  const hasRadar = leg.radar_price != null;
-  if (!hasConfirmed && !hasRadar) return null;
-  if (hasConfirmed && !hasRadar) {
-    return {
-      price: leg.current_price, airport: leg.current_airport, source: leg.current_source,
-      confirmed: true, ...priceAge(leg.current_price_at, leg),
-    };
-  }
-  if (hasRadar && !hasConfirmed) {
-    return {
-      price: leg.radar_price, airport: leg.radar_airport, source: 'radar',
-      confirmed: false, ...priceAge(leg.radar_price_at, leg),
-    };
-  }
-  // Os dois existem — o mais recente vence. Sem timestamp de um dos dois
-  // (não deveria acontecer em dado gravado por esta fatia em diante, mas
-  // pode em pernas já confirmadas antes dela): quem TEM timestamp vence —
-  // uma comparação com Invalid Date nunca decide sozinha.
-  const radarAt = leg.radar_price_at;
-  const confirmedAt = leg.current_price_at;
-  const radarIsNewer = radarAt != null
-    && (confirmedAt == null || new Date(radarAt).getTime() > new Date(confirmedAt).getTime());
-  return radarIsNewer
-    ? { price: leg.radar_price, airport: leg.radar_airport, source: 'radar', confirmed: false, ...priceAge(radarAt, leg) }
-    : { price: leg.current_price, airport: leg.current_airport, source: leg.current_source, confirmed: true, ...priceAge(confirmedAt, leg) };
+  const { best, days, status } = leg.price;
+  const tone = status.kind === 'old' || leg.status === 'dismissed' ? 'leg-price--old'
+    : isBelowCeiling(leg) ? 'leg-price--below' : 'leg-price--above';
+  const isReturn = leg.direction === 'return';
+  const rows = days.map(({ date, option, availableFrom }) => {
+    const airportHtml = option ? `<span class="leg-airport">${escapeAttr(option.airport)}</span>` : '';
+    // Na volta o aeroporto vai sob a data: ao lado do preço não cabe no celular.
+    const dayLabel = isReturn
+      ? `<span class="leg-day-label">${weekdayShortPt(date)} ${formatDateBr(date)}${airportHtml}</span>` : '';
+    const airport = option?.airport ?? best?.airport ?? 'GIG';
+    const link = `<a class="small leg-buy-link" href="${legDayLink(leg, date, airport)}" target="_blank" rel="noopener">Ver/comprar</a>`;
+    let price = '';
+    if (option) {
+      const size = option === best ? 'leg-price--best' : 'leg-price--other';
+      price = `<span class="leg-price ${tone} ${size}">${formatBrl(option.price)}</span>${isReturn ? '' : airportHtml}`;
+    } else if (best) {
+      price = `<span class="leg-airport">${availableFrom ? `a partir de ${formatDateBr(availableFrom)}` : 'sem preço recente'}</span>`;
+    }
+    return `<div class="leg-day">${dayLabel}${price}${link}</div>`;
+  }).join('');
+
+  return `
+    <div class="leg-status leg-status--${status.kind}">
+      <strong>${status.title}</strong>${status.detail ? `<span>${status.detail}</span>` : ''}
+    </div>
+    ${rows}`;
 }
 
 function renderLegRow(leg, weekend) {
-  const { title, date } = legLabel(leg, weekend);
+  const { title, date, suggestedDate } = legLabel(leg, weekend);
   const isPurchased = leg.status === 'purchased';
   const isDismissed = leg.status === 'dismissed';
   const row = document.createElement('div');
   row.className = `leg-row${isPurchased ? ' is-bought' : ''}${isDismissed ? ' is-dismissed' : ''}`;
 
-  const displayed = displayedLegPrice(leg);
-  const livePriceText = displayed
-    ? `R$ ${Number(displayed.price).toFixed(2)}`
-    : '— sem preço ainda';
-  const sourceBits = displayed ? [displayed.airport, displayed.source].filter(Boolean) : [];
-  const sourceText = displayed && sourceBits.length ? ` (${sourceBits.join(' · ')})` : '';
-  // Preço não confirmado precisa ser identificável a olho nu, sem depender
-  // de memória (pedido do usuário) — badge visível junto do número.
-  const unconfirmedBadge = displayed && !displayed.confirmed
-    ? ' <span class="leg-unconfirmed">não confirmado</span>' : '';
-  // O confirmado NUNCA some da tela quando o radar assume a frente — some
-  // aqui embaixo, discreto, com a própria idade (não a do preço principal;
-  // mesmo fallback de priceAge, pro rótulo não ficar "nunca verificado"
-  // quando current_price_at é nulo mas last_live_check_at não é).
-  let secondaryConfirmedHtml = '';
-  if (displayed && !displayed.confirmed && leg.current_price != null) {
-    const confirmedAge = priceAge(leg.current_price_at, leg);
-    const confirmedLabel = confirmedAge.verificationOnly ? 'verificado' : 'confirmado';
-    secondaryConfirmedHtml = `<small class="leg-price-secondary">${confirmedLabel} ${formatLastCheck(confirmedAge.at)}: R$ ${Number(leg.current_price).toFixed(2)}</small>`;
-  }
-
-  const priceState = legPriceState(leg);
-  const badge = legStatusBadge(leg, priceState);
-  const purchaseLink = legPurchaseLink(leg, weekend);
-
-  // Perna comprada com valor pago: valor pago vira o número grande (dado que
-  // já importa mais que o preço ao vivo), preço ao vivo passa a nota riscada.
-  // Sem valor pago (comprar não exige preenchê-lo): NÃO inverter — o preço ao
-  // vivo continua como número principal, sem riscar, com nota discreta no
-  // lugar do valor pago (pedido do usuário, 27/07 — evita mostrar dado que
-  // não existe como se fosse o principal).
-  let priceClass = 'leg-price';
-  let priceHtml;
-  if (isPurchased && leg.paid_price != null) {
-    priceClass += ' leg-price--paid';
-    priceHtml = `R$ ${Number(leg.paid_price).toFixed(2)}` +
-      `<s class="leg-price-live">hoje ${livePriceText}</s>` +
-      `<small class="leg-price-note">você pagou</small>`;
-  } else if (isPurchased) {
-    priceHtml = `${livePriceText}${sourceText}<small class="leg-price-note">valor não informado</small>`;
-  } else if (isDismissed) {
-    // Sem cor de "abaixo/acima do teto": a perna não pede ação.
-    priceClass += ' leg-price--none';
-    priceHtml = `${livePriceText}${sourceText}`;
-  } else {
-    priceClass += priceState === 'below' ? ' leg-price--below'
-      : priceState === 'above' ? ' leg-price--above'
-      : ' leg-price--none';
-    priceHtml = `${livePriceText}${sourceText}${unconfirmedBadge}${secondaryConfirmedHtml}`;
-  }
-
-  // "verificado" (não "atualizado") quando caiu no fallback de
-  // last_live_check_at — não é a idade do preço, é a da última tentativa.
-  const updatedLabel = displayed && displayed.verificationOnly ? 'verificado' : 'atualizado';
+  const badge = legStatusBadge(leg);
 
   const notesFilled = !!(leg.notes ?? '').toString().trim();
   const paidFilled = leg.paid_price != null && leg.paid_price !== '';
@@ -322,12 +237,8 @@ function renderLegRow(leg, weekend) {
   row.innerHTML = `
     <div class="leg-row-main">
       <span class="leg-title">${title}${date ? ' ' + formatDateBr(date) : ''}</span>
-      <span class="${priceClass}">${priceHtml}</span>
     </div>
-    <div class="leg-row-meta">
-      <span class="leg-updated">${updatedLabel} ${formatLastCheck(displayed && displayed.at)}</span>
-      <a class="small leg-buy-link" href="${purchaseLink}" target="_blank" rel="noopener">Ver/comprar</a>
-    </div>
+    ${legPriceHtml(leg)}
     ${sharedHtml}
     <div class="leg-row-controls">
       <label class="leg-ceiling-label">
@@ -596,12 +507,15 @@ function renderLegRow(leg, weekend) {
     // monitorado, a data precisa vir junto — senão o painel nasce num estado
     // que a própria validação de baixo bloqueia (hora sem data). Cadeia:
     // snapshot → data da perna → data crua do voo monitorado → vazio.
-    airlineInput.value = snapshot?.purchased_airline ?? leg.current_airline ?? '';
-    dateInput.value = snapshotParts.date ?? date ?? robotDate ?? '';
-    timeInput.value = snapshotParts.time ?? robotTime ?? '';
+    // Companhia e hora do robô só valem se forem da mesma data sugerida.
+    const legDate = date ?? suggestedDate ?? robotDate;
+    const sameFlight = robotDate != null && robotDate === legDate;
+    airlineInput.value = snapshot?.purchased_airline ?? (sameFlight ? leg.current_airline : null) ?? '';
+    dateInput.value = snapshotParts.date ?? legDate ?? '';
+    timeInput.value = snapshotParts.time ?? (sameFlight ? robotTime : null) ?? '';
     const getSelectedAirport = wireAirportToggle(
       airportButtons,
-      snapshot?.purchased_airport ?? leg.current_airport ?? null,
+      snapshot?.purchased_airport ?? leg.price.best?.airport ?? null,
       () => {},
     );
 
@@ -787,7 +701,7 @@ function renderCard(weekend) {
         <div class="card-done-dates">✓ ${formatDateBr(weekend.outbound_date)} → ${formatDateBr(weekend.return_sunday)} ou ${formatDateBr(weekend.return_monday)}</div>
         <div class="card-done-sub">${countText} · ida e volta resolvidas</div>
       </div>
-      ${paidTotal ? `<div class="card-done-total">R$ ${paidTotal.total.toFixed(2)}<small>${paidTotal.label}</small></div>` : ''}
+      ${paidTotal ? `<div class="card-done-total">${formatBrl(paidTotal.total)}<small>${paidTotal.label}</small></div>` : ''}
       <div class="card-done-chev">▾</div>
     `;
     doneHead.addEventListener('click', () => card.classList.toggle('is-collapsed'));
@@ -797,16 +711,8 @@ function renderCard(weekend) {
   return card;
 }
 
-// Mesmo predicado de "abaixo do teto" usado no Dashboard (renderAcaoDoDia,
-// dashboard.js) — mantido em sincronia manualmente, os dois arquivos não
-// compartilham módulo hoje.
-function legBelowCeiling(leg) {
-  return leg.status === 'monitoring' && leg.current_price != null &&
-    Number(leg.current_price) <= Number(leg.price_ceiling);
-}
-
 function legHasNoPrice(leg) {
-  return leg.status === 'monitoring' && leg.current_price == null;
+  return leg.status === 'monitoring' && leg.price.best == null;
 }
 
 // Filtros extra da aba Compras — combinam com a aba atual (E lógico), nunca
@@ -816,7 +722,7 @@ function weekendMatchesFilter(weekend, filter) {
   const legs = weekend.weekend_legs || [];
   switch (filter) {
     case 'abaixo-do-teto':
-      return legs.some(legBelowCeiling);
+      return legs.some(isBelowCeiling);
     case 'sem-preco':
       return legs.some(legHasNoPrice);
     case 'feriado-alta-temporada':
@@ -862,6 +768,7 @@ function renderWeekends() {
     grid.appendChild(renderCard(weekend));
   }
 
+  updateLastSearch();
   updateProgress();
 }
 
@@ -878,6 +785,12 @@ function wirePastToggle() {
     showPast = !showPast;
     renderWeekends();
   });
+}
+
+function updateLastSearch() {
+  const { total, updated } = updatedCounts(allWeekends, TODAY);
+  document.getElementById('last-search').textContent =
+    `Última busca: ${searchState?.lastSearch ?? 'sem informação'} · ${updated} de ${total} viagens com preço atualizado`;
 }
 
 function updateProgress() {
@@ -897,23 +810,23 @@ function normalizeLegRow(row) {
 }
 
 async function loadWeekends() {
-  // Fatia C, Parte 2 — 5 consultas independentes, nenhuma misturada num
+  // Fatia C, Parte 2 — consultas independentes, nenhuma misturada num
   // select('*') só. As 2 primeiras mantêm o comportamento de erro bloqueante
   // de antes (sem elas o painel não tem o que mostrar); as 3 novas falham
   // suave — funcionalidade nova não deve derrubar o painel inteiro.
-  const [wRes, lRes, legsRes, sharedRes, snapshotRes] = await Promise.all([
+  const [wRes, lRes, legsRes, sharedRes, snapshotRes, search] = await Promise.all([
     supabase.from('weekends').select('*').order('outbound_date', { ascending: true }),
     supabase.from('weekend_leg_effective').select('*'),
-    supabase.from('weekend_legs').select(
-      'id, current_airline, current_departure_time, current_price_at, radar_price, radar_price_at, radar_airport'
-    ),
+    supabase.from('weekend_legs').select('id, current_airline, current_departure_time, current_price_at'),
     supabase.from('weekend_leg_purchase_shared')
       .select('leg_id, user_id, purchased_airline, purchased_airport, purchased_departure_time')
       .neq('user_id', currentUserId), // policy devolve a própria linha também — filtro no front é obrigatório
     supabase.from('weekend_leg_user_state')
       .select('leg_id, purchased_airline, purchased_airport, purchased_departure_time')
       .eq('user_id', currentUserId), // defesa em profundidade, além da RLS
+    loadSearchState(supabase),
   ]);
+  searchState = search;
 
   if (wRes.error) {
     alert('Erro ao carregar fins de semana: ' + wRes.error.message);
@@ -945,20 +858,14 @@ async function loadWeekends() {
     const flight = flightById[leg.id];
     leg.current_airline = flight?.current_airline ?? null;
     leg.current_departure_time = flight?.current_departure_time ?? null;
-    // Radar de calendário, Fatia 2 (04/09/2026) — weekend_leg_effective
-    // (view) não foi recriada nesta fatia por decisão explícita (Dashboard
-    // continua lendo só preço confirmado); Compras ganha as colunas novas
-    // por este segundo select direto em weekend_legs, igual current_airline.
-    leg.current_price_at = flight?.current_price_at ?? null;
-    leg.radar_price = flight?.radar_price ?? null;
-    leg.radar_price_at = flight?.radar_price_at ?? null;
-    leg.radar_airport = flight?.radar_airport ?? null;
+    leg.current_price_at = flight?.current_price_at ?? null; // fora da view
     leg.shared_purchases = sharedByLeg[leg.id] || [];
     leg.purchased_snapshot = snapshotByLeg[leg.id] || null;
     (legsByWeekend[leg.weekend_id] ??= []).push(leg);
   }
 
   allWeekends = (wRes.data || []).map((w) => ({ ...w, weekend_legs: legsByWeekend[w.id] || [] }));
+  attachPrices(allWeekends, await loadPriceGrid(supabase, allWeekends, TODAY), TODAY);
   renderWeekends();
 }
 

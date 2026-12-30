@@ -160,10 +160,13 @@ def run_sweep(system_config: dict) -> dict:
 # Leitura para main.py. Nada aqui consulta a SerpApi.
 # ----------------------------------------------------------------------------
 
-def load_direct_grid(legs: list[dict]) -> list[dict]:
+FRESH_HOURS = 24  # mesmo prazo do site (docs/js/leg-price.js)
+
+
+def load_direct_grid(legs: list[dict], hours: int = SWEEP_INTERVAL_HOURS) -> list[dict]:
     """Preços da última varredura, domingo e segunda das voltas incluídos. O
-    prazo é o intervalo mínimo entre varreduras: nunca mistura duas."""
-    since = datetime.now(timezone.utc) - timedelta(hours=SWEEP_INTERVAL_HOURS)
+    prazo padrão é o intervalo mínimo entre varreduras: nunca mistura duas."""
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
     dates = [d for leg in legs for _, d in date_candidates(leg)]
     return get_weekend_radar_grid_for_dates(dates, since.isoformat(), SOURCE_SERPAPI)
 

@@ -4,6 +4,9 @@ import { loadAirports, findByIata } from './airports.js';
 import { buyingWindowAdvice } from './buying-window.js';
 import { weekendTags } from './holidays.js';
 import { legTravelDate, todaySaoPaulo } from './weekend-dates.js';
+import {
+  BUYING_CUTOFF_DATE, attachPrices, formatBrl, isBelowCeiling, loadPriceGrid, loadSearchState,
+} from './leg-price.js';
 
 const DEFAULT_SETTINGS = {
   window_3d_pct: 10,
@@ -13,7 +16,6 @@ const DEFAULT_SETTINGS = {
 };
 
 const URGENCY_WINDOW_DAYS = 60;
-const BLOCK_RECENT_HOURS = 48;
 
 // Fatia B (08/08/2026) — etiqueta de escopo por bloco. O Dashboard mistura
 // decisão pessoal do usuário logado (progresso, orçamento, tetos, rotas) com
@@ -78,12 +80,6 @@ document.addEventListener('theme:change', () => {
   });
 });
 
-// Primeiro fim de semana alvo de compra real (decisão de 28/07/2026, ver
-// CLAUDE.md/STATE.md) — fins de semana antes disso são monitorados de
-// propósito (histórico/teste), mas não contam nas métricas de progresso e
-// orçamento abaixo.
-const BUYING_CUTOFF_DATE = '2027-01-29';
-
 function formatDateBr(iso) {
   if (!iso) return '?';
   return `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
@@ -122,10 +118,8 @@ function isWeekendComplete(weekend) {
 
 function renderAcaoDoDia(allLegs) {
   const section = document.getElementById('acao-do-dia');
-  const hits = allLegs.filter((leg) =>
-    leg.status === 'monitoring' && leg.current_price != null &&
-    Number(leg.current_price) <= Number(leg.price_ceiling)
-  );
+  const hits = allLegs.filter(isBelowCeiling);
+  const oldCount = hits.filter((leg) => leg.price.status.kind !== 'fresh').length;
 
   if (!hits.length) {
     section.innerHTML = `
@@ -139,6 +133,7 @@ function renderAcaoDoDia(allLegs) {
     <h2>Ação do dia</h2>
     <a href="compras.html?filtro=abaixo-do-teto" style="text-decoration:none;">
       <p class="stat-big" style="color:var(--good);margin:0;">${hits.length} perna${hits.length === 1 ? '' : 's'} abaixo do teto agora</p>
+      ${oldCount ? `<p class="price-meta">${oldCount} com preço sem atualização nas últimas 24h: confira no site antes de decidir.</p>` : ''}
       <p class="price-meta">Toque para ver em Compras →</p>
     </a>
   `;
@@ -240,10 +235,6 @@ function escapeHtml(text) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-function formatBrl(value) {
-  return `R$ ${Number(value).toFixed(2)}`;
-}
-
 // Soma só o que tem valor; quem não tem entra na contagem do aviso — nunca
 // some do total em silêncio (total parcial + "(N sem valor informado)").
 function paidSummary(legs) {
@@ -337,21 +328,19 @@ function renderMinhasCompras(weekends, today) {
 
 // ---------- (d) Melhores oportunidades ----------
 
-function opportunityItemHtml(leg, weekendById, priceNote) {
-  const weekend = weekendById[leg.weekend_id];
+function opportunityItemHtml(leg, priceNote) {
   const label = leg.direction === 'outbound' ? 'Ida' : 'Volta';
-  const dateLabel = weekend ? formatDateBrShort(weekend.outbound_date) : '';
-  const sourceLabel = leg.current_source ? ` · <span class="price-meta">${leg.current_source}</span>` : '';
-  return `<li><a href="compras.html#weekend-${leg.weekend_id}"><span>${dateLabel} · ${label}</span><span>R$ ${Number(leg.current_price).toFixed(2)} (${priceNote})${sourceLabel}</span></a></li>`;
+  const { best, status } = leg.price;
+  return `<li><a href="compras.html#weekend-${leg.weekend_id}"><span>${formatDateBrShort(best.date)} · ${label}</span><span>${formatBrl(best.price)} (${priceNote}) · <span class="price-meta">${status.title}</span></span></a></li>`;
 }
 
-function renderOportunidades(allLegs, weekendById) {
+function renderOportunidades(allLegs) {
   const section = document.getElementById('oportunidades');
   const candidates = allLegs
-    .filter((l) => l.status === 'monitoring' && l.current_price != null)
+    .filter((l) => l.status === 'monitoring' && l.price.best)
     .map((l) => ({
       leg: l,
-      distPct: (Number(l.current_price) - Number(l.price_ceiling)) / Number(l.price_ceiling) * 100,
+      distPct: (l.price.best.price - Number(l.price_ceiling)) / Number(l.price_ceiling) * 100,
     }));
 
   if (!candidates.length) {
@@ -369,15 +358,15 @@ function renderOportunidades(allLegs, weekendById) {
     .slice(0, 5);
   const aboveCeiling = candidates
     .filter((c) => c.distPct > 0)
-    .sort((a, b) => Number(a.leg.current_price) - Number(b.leg.current_price))
+    .sort((a, b) => a.leg.price.best.price - b.leg.price.best.price)
     .slice(0, 5);
 
   const belowHtml = belowCeiling.length
-    ? `<ul class="link-list">${belowCeiling.map(({ leg, distPct }) => opportunityItemHtml(leg, weekendById, `${Math.abs(distPct).toFixed(0)}% abaixo do teto`)).join('')}</ul>`
+    ? `<ul class="link-list">${belowCeiling.map(({ leg, distPct }) => opportunityItemHtml(leg, `${Math.abs(distPct).toFixed(0)}% abaixo do teto`)).join('')}</ul>`
     : `<p class="price-meta">Nenhuma perna abaixo do teto agora.</p>`;
 
   const aboveHtml = aboveCeiling.length
-    ? `<ul class="link-list">${aboveCeiling.map(({ leg, distPct }) => opportunityItemHtml(leg, weekendById, `${Math.abs(distPct).toFixed(0)}% acima do teto`)).join('')}</ul>`
+    ? `<ul class="link-list">${aboveCeiling.map(({ leg, distPct }) => opportunityItemHtml(leg, `${Math.abs(distPct).toFixed(0)}% acima do teto`)).join('')}</ul>`
     : `<p class="price-meta">Nenhuma outra perna com preço registrado.</p>`;
 
   section.innerHTML = `
@@ -422,19 +411,19 @@ function renderOrcamento(weekends) {
   // mais a média do que já foi pago — com poucas compras reais essa média
   // fica instável demais pra projetar (Parte 9, 28/07/2026).
   const monitoringPrices = inScopeLegs
-    .filter((l) => l.status === 'monitoring' && l.current_price != null)
-    .map((l) => Number(l.current_price));
+    .filter((l) => l.status === 'monitoring' && l.price.best)
+    .map((l) => l.price.best.price);
 
   let estimateLine = 'Sem preços suficientes nas pernas restantes ainda pra estimar o total.';
   if (remaining > 0 && monitoringPrices.length) {
     const medianPrice = median(monitoringPrices);
     const estimate = totalPaid + medianPrice * remaining;
-    estimateLine = `Estimativa se as ${remaining} pernas restantes saírem na mediana atual (R$ ${medianPrice.toFixed(2)}): <strong>R$ ${estimate.toFixed(2)}</strong> — é estimativa, não projeção real.`;
+    estimateLine = `Estimativa se as ${remaining} pernas restantes saírem na mediana atual (${formatBrl(medianPrice)}): <strong>${formatBrl(estimate)}</strong> — é estimativa, não projeção real.`;
   }
 
   section.innerHTML = `
     <h2>Orçamento</h2>
-    <p class="stat-big">R$ ${totalPaid.toFixed(2)}</p>
+    <p class="stat-big">${formatBrl(totalPaid)}</p>
     <p class="price-meta">gasto até agora, a partir de ${formatDateBrShort(BUYING_CUTOFF_DATE)} (com base em ${withPaid.length} perna${withPaid.length === 1 ? '' : 's'} com valor registrado)</p>
     <p class="price-meta">${estimateLine}</p>
   `;
@@ -442,7 +431,7 @@ function renderOrcamento(weekends) {
 
 // ---------- (f) Saúde do sistema ----------
 
-async function renderSaude(liveActive) {
+async function renderSaude(priceSource) {
   const section = document.getElementById('saude-sistema');
   const since24h = new Date(Date.now() - 24 * 3600000).toISOString();
   const since7d = new Date(Date.now() - 7 * 24 * 3600000).toISOString();
@@ -451,14 +440,12 @@ async function renderSaude(liveActive) {
     { count: count24h },
     { count: count7d },
     { data: lastRunRows },
-    { data: blockedRows },
-    { data: scrapeStateRows },
+    search,
   ] = await Promise.all([
     supabase.from('weekend_leg_run_log').select('id', { count: 'exact', head: true }).gte('ran_at', since24h),
     supabase.from('weekend_leg_run_log').select('id', { count: 'exact', head: true }).gte('ran_at', since7d),
     supabase.from('weekend_leg_run_log').select('ran_at').order('ran_at', { ascending: false }).limit(1),
-    supabase.from('bot_state').select('value').eq('key', 'weekend_batch_blocked_at').limit(1),
-    supabase.from('bot_state').select('key, value').in('key', ['weekend_scrape_stage', 'weekend_scrape_clean_days']),
+    loadSearchState(supabase),
   ]);
 
   const lastRun = lastRunRows && lastRunRows[0] ? new Date(lastRunRows[0].ran_at) : null;
@@ -466,34 +453,20 @@ async function renderSaude(liveActive) {
     ? lastRun.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })
     : 'ainda não executou';
 
-  const blockedAt = blockedRows && blockedRows[0] ? new Date(blockedRows[0].value) : null;
-  const blockedRecent = blockedAt && (Date.now() - blockedAt.getTime()) < BLOCK_RECENT_HOURS * 3600000;
-
-  // liveActive: true/false vindo de system_config, ou null se a consulta
-  // falhou/tabela ainda não existe — degrada pra "desconhecido" em vez de
-  // quebrar o resto do painel.
-  const liveStatusLabel = liveActive === null ? 'desconhecido' : (liveActive ? 'ativa' : 'desligada');
-  const liveStatusClass = liveActive === null ? 'neutral' : (liveActive ? 'good' : 'neutral');
-
-  // Escalonamento automático de frequência (Parte 10, 28/07/2026) — stage
-  // 0/1/2 vem de bot_state, texto local em vez de importar telegram_notifier.
-  const scrapeStateByKey = Object.fromEntries((scrapeStateRows || []).map((r) => [r.key, r.value]));
-  const stage = Number(scrapeStateByKey.weekend_scrape_stage ?? 0);
-  const cleanDays = Number(scrapeStateByKey.weekend_scrape_clean_days ?? 0);
-  const EXECUTIONS_PER_STAGE = { 0: 1, 1: 2, 2: 3 };
-  const stageLine = stage >= 2
-    ? `Frequência de scraping: Estágio 2 (3x/dia) · teto automático atingido`
-    : `Frequência de scraping: Estágio ${stage} (${EXECUTIONS_PER_STAGE[stage]}x/dia) · ${cleanDays} de 5 dias limpos pro próximo degrau`;
+  // priceSource null = a leitura de system_config falhou.
+  const isOn = priceSource === 'serpapi';
+  const searchBadge = priceSource === null ? '<span class="badge neutral">desconhecida</span>'
+    : !isOn ? '<span class="badge warn">desligada</span>'
+    : !search ? '<span class="badge neutral">sem informação</span>'
+    : search.ok ? '<span class="badge good">funcionando</span>' : '<span class="badge warn">com problema</span>';
 
   section.innerHTML = `
     <h2>Saúde do sistema</h2>
     <p class="price-meta">Última execução do robô: ${lastRunText}</p>
-    <p class="price-meta">Pernas checadas: ${count24h ?? 0} nas últimas 24h · ${count7d ?? 0} nos últimos 7 dias</p>
-    <p class="price-meta">Consulta de preço ao vivo: <span class="badge ${liveStatusClass}">${liveStatusLabel}</span></p>
-    <p class="price-meta">${stageLine}</p>
-    ${blockedRecent
-      ? `<p class="price-meta"><span class="badge warn">⚠️ bloqueio detectado</span> em ${blockedAt.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}</p>`
-      : '<p class="price-meta">Sem bloqueios recentes.</p>'}
+    <p class="price-meta">Pernas checadas na Travelpayouts: ${count24h ?? 0} nas últimas 24h · ${count7d ?? 0} nos últimos 7 dias</p>
+    <p class="price-meta">Busca de voo direto (SerpApi): ${searchBadge}</p>
+    <p class="price-meta">Última busca: ${search?.lastSearch ?? 'sem informação'}</p>
+    <p class="price-meta">Consultas usadas no mês: ${search ? `${search.queries} de ${search.limit}` : 'sem informação'}</p>
   `;
 }
 
@@ -601,9 +574,9 @@ function renderLegacyCard(route, history, settings, isDomestic, lastOutcome) {
     <h3>${route.origin} → ${route.destination}</h3>
     ${latest != null ? `
       <span class="badge ${badgeClass}">${badgeText}</span>
-      <div class="price">${route.currency} ${latest.toFixed(2)}</div>
+      <div class="price">${route.currency === 'BRL' ? formatBrl(latest) : `${route.currency} ${latest.toFixed(2)}`}</div>
       ${flightLine}
-      <div class="price-meta">meta: ${route.target_price ?? '—'} · ${route.target_percent_below_avg ?? '—'}% abaixo da média · estadia: ${route.trip_duration_weeks ? route.trip_duration_weeks + ' semana(s)' : 'sem restrição'}</div>
+      <div class="price-meta">meta: ${route.target_price != null ? formatBrl(route.target_price) : '—'} · ${route.target_percent_below_avg ?? '—'}% abaixo da média · estadia: ${route.trip_duration_weeks ? route.trip_duration_weeks + ' semana(s)' : 'sem restrição'}</div>
       <canvas height="120"></canvas>
     ` : `<p class="price-meta">${emptyMessage}</p>`}
     <div class="advisory ${advice.personalized ? 'personalized' : ''}">${advice.text}</div>
@@ -758,11 +731,12 @@ async function initPage(session) {
     { data: settingsRows },
     systemConfigResult,
     snapshotRes,
+    legPriceTimes,
   ] = await Promise.all([
     supabase.from('weekends').select('*').order('outbound_date', { ascending: true }),
     supabase.from('weekend_leg_effective').select('*'),
     supabase.from('settings').select('*').eq('user_id', session.user.id).limit(1),
-    supabase.from('system_config').select('fast_flights_enabled').limit(1)
+    supabase.from('system_config').select('price_source').limit(1)
       .then((res) => res, (err) => ({ data: null, error: err })),
     // Snapshot do voo comprado (companhia/aeroporto/horário) — a MESMA
     // consulta de compras.js; a RLS wlus_select_own só devolve linhas do
@@ -770,6 +744,9 @@ async function initPage(session) {
     supabase.from('weekend_leg_user_state')
       .select('leg_id, purchased_airline, purchased_airport, purchased_departure_time')
       .eq('user_id', session.user.id) // defesa em profundidade, além da RLS
+      .then((res) => res, (err) => ({ data: null, error: err })),
+    // Horário do preço da Travelpayouts, que a view não traz.
+    supabase.from('weekend_legs').select('id, current_price_at')
       .then((res) => res, (err) => ({ data: null, error: err })),
   ]);
 
@@ -791,15 +768,19 @@ async function initPage(session) {
   // Sem normalizar leg_id -> id (o que compras.js precisa fazer): nenhuma
   // função deste arquivo referencia leg.id. purchased_snapshot no mesmo
   // formato de compras.js, que é o que legTravelDate (weekend-dates.js) lê.
+  if (legPriceTimes?.error) console.error('Erro ao carregar horário dos preços:', legPriceTimes.error);
+  const priceAtByLeg = Object.fromEntries((legPriceTimes?.data || []).map((r) => [r.id, r.current_price_at]));
   const legsByWeekend = {};
   for (const row of legRows || []) {
+    row.current_price_at = priceAtByLeg[row.leg_id] ?? null;
     row.purchased_snapshot = snapshotByLeg[row.leg_id] || null;
     (legsByWeekend[row.weekend_id] ??= []).push(row);
   }
 
   const allWeekends = (weekends || []).map((w) => ({ ...w, weekend_legs: legsByWeekend[w.id] || [] }));
+  const today = pageToday();
+  attachPrices(allWeekends, await loadPriceGrid(supabase, allWeekends, today), today);
   const allLegs = allWeekends.flatMap((w) => w.weekend_legs || []);
-  const weekendById = Object.fromEntries(allWeekends.map((w) => [w.id, w]));
 
   // system_config pode ainda não existir (SQL da Etapa 3 não rodado) ou a
   // consulta pode falhar — degrada pra "desconhecido" (null) em vez de
@@ -807,15 +788,15 @@ async function initPage(session) {
   const systemConfigRow = systemConfigResult && !systemConfigResult.error && systemConfigResult.data
     ? systemConfigResult.data[0]
     : null;
-  const liveActive = systemConfigRow ? systemConfigRow.fast_flights_enabled !== false : null;
+  const priceSource = systemConfigRow ? systemConfigRow.price_source : null;
 
   renderAcaoDoDia(allLegs);
   renderUrgencia(allWeekends);
   renderProgresso(allLegs, allWeekends);
-  renderMinhasCompras(allWeekends, pageToday());
-  renderOportunidades(allLegs, weekendById);
+  renderMinhasCompras(allWeekends, today);
+  renderOportunidades(allLegs);
   renderOrcamento(allWeekends);
-  await renderSaude(liveActive);
+  await renderSaude(priceSource);
   renderFeriados(allWeekends);
   await renderLegacyRoutes(session);
 
