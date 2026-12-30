@@ -375,39 +375,21 @@ def build_serpapi_failure_message(reason: str, last_success_at: str | None) -> s
     ])
 
 
-def build_weekly_weekend_summary(weekend_reports: list[dict], per_user: list[dict], cutoff: str) -> str:
+def build_weekly_weekend_summary(prices: list[dict] | None, per_user: list[dict], cutoff: str) -> str:
     """Resumo semanal curado (segundas-feiras): 10 pernas mais baratas + 10
-    mais próximas, sem listar as ~132 inteiras (a mensagem cresceria demais).
+    mais próximas.
+
+    `prices` (30/12/2026): o preço que o site mostra, só da SerpApi de menos de
+    24h, uma entrada de serpapi_check.cheapest_direct por perna pendente; quem
+    não tem preço assim fica fora. None = a leitura falhou. Listas ÚNICAS, não
+    por usuário: preço de mercado é o mesmo para todo mundo.
 
     `per_user` (E7-7, 05/09/2026): [{'label', 'total', 'purchased'}], já
     ordenado por `user_id` pelo chamador (main.py) — uma linha de progresso por
     usuário, porque cada um compra a própria passagem, não a mesma (motivo
-    completo em `supabase_client.get_weekend_leg_counts`). Substituiu o par
-    `total`/`purchased`, que era um número só, calculado pela interseção entre
-    usuários. Lista VAZIA é o modo degradado (nenhum usuário em `settings`):
-    sai uma linha dizendo isso, nunca um "0 de 0 pernas compradas", que
-    pareceria progresso zerado — mesmo princípio do `ceiling_label`
-    "indisponível" no alerta de perna.
-
-    As listas de preço abaixo continuam ÚNICAS, não por usuário: preço de
-    mercado é o mesmo para todo mundo; só o progresso de compra é pessoal.
-
-    `cutoff` (Fatia D1, 12/08/2026): as duas listas passam a considerar só
-    pernas de fim de semana >= cutoff — mesma regra que já corta os números de
-    `per_user` (get_weekend_leg_counts, chamado por main.py) e que o
-    Dashboard já aplica desde 28/07/2026 (docs/js/dashboard.js). Recortado
-    pela `outbound_date` do FIM DE SEMANA (âncora), tanto para a perna de ida
-    quanto para a de volta.
-
-    Nota: `weekend_reports` é só o que esta EXECUÇÃO checou hoje (lote fli +
-    cache), não um acúmulo da semana — "resumo semanal" é o nome da rotina
-    (roda só às segundas), não do dado. Com o filtro de janela, a lista de
-    elegíveis nas próximas semanas costuma ser pequena (a janela deslizante do
-    lote fli tem 183 dias — cruza com a janela de compra em poucas dezenas de
-    pernas por vez) — daí o estado vazio abaixo passar a ser comum, não sinal
-    de falha."""
-    ok_reports = [r for r in weekend_reports if r["status"] == "ok" and r["outbound_date"] >= cutoff]
-
+    completo em `supabase_client.get_weekend_leg_counts`). Lista VAZIA é o modo
+    degradado (nenhum usuário em `settings`): sai uma linha dizendo isso, nunca
+    um "0 de 0 pernas compradas", que pareceria progresso zerado."""
     lines = ["📅 <b>Resumo semanal — pernas RIO↔BSB</b>"]
     if per_user:
         for entry in per_user:
@@ -421,27 +403,20 @@ def build_weekly_weekend_summary(weekend_reports: list[dict], per_user: list[dic
         )
     lines.append(f"Janela de compra a partir de {format_date_br(cutoff)}")
 
-    if ok_reports:
-        def leg_label(r: dict) -> str:
-            direction_word = "ida" if r["direction"] == "outbound" else "volta"
-            return f"{format_date_br(r['outbound_date'])} ({direction_word})"
-
-        cheapest = sorted(ok_reports, key=lambda r: r["price"])[:10]
-        lines.append("\n<b>Mais baratas agora:</b>")
-        for r in cheapest:
-            lines.append(f"· {leg_label(r)}: R$ {r['price']:.2f}")
-
-        nearest = sorted(ok_reports, key=lambda r: r["outbound_date"])[:10]
-        lines.append("\n<b>Mais próximas:</b>")
-        for r in nearest:
-            lines.append(f"· {leg_label(r)}: R$ {r['price']:.2f}")
+    if prices is None:
+        lines.append("\n⚠️ Não foi possível ler os preços agora. Veja no site.")
+    elif not prices:
+        lines.append("\nNenhuma perna pendente com preço de menos de 24h agora.")
     else:
-        lines.append(
-            f"\nNenhuma perna dentro da janela de compra (a partir de {format_date_br(cutoff)}) "
-            "foi checada na execução de hoje — normal enquanto a janela deslizante do lote de "
-            "consulta ao vivo (~6 meses) ainda cobre poucas pernas dentro da janela de compra; "
-            "cresce com o tempo."
-        )
+        def price_line(p: dict) -> str:
+            direction_word = "ida" if p["direction"] == "outbound" else "volta"
+            return f"· {format_date_br(p['date'])} ({direction_word}): {_brl(p['price'])}"
+
+        lines.append("Voo direto, visto há menos de 24h. Ida a partir das 15h, volta no domingo.")
+        lines.append("\n<b>Mais baratas agora:</b>")
+        lines += [price_line(p) for p in sorted(prices, key=lambda p: (p["price"], p["date"]))[:10]]
+        lines.append("\n<b>Mais próximas:</b>")
+        lines += [price_line(p) for p in sorted(prices, key=lambda p: p["date"])[:10]]
 
     return "\n".join(lines)
 

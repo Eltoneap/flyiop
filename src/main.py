@@ -893,7 +893,18 @@ def main() -> None:
             {"label": user_label(user_id, settings_cache), "total": total, "purchased": purchased}
             for user_id, (total, purchased) in get_weekend_leg_counts(buying_cutoff).items()
         ]
-        send_message(build_weekly_weekend_summary(weekend_reports, per_user_counts, buying_cutoff))
+        # O mesmo preço do site (30/12/2026): o que a SerpApi já gravou, sem
+        # consulta nova. Falha na leitura não derruba o resumo.
+        try:
+            summary_legs = pending_legs(get_active_legs(), buying_cutoff)
+            summary_grid = _grid_index_with_swept_at(load_direct_grid(summary_legs))
+            found = [cheapest_direct(leg, summary_grid, today) for leg in summary_legs]
+            summary_prices = [price for price in found if price]
+        except Exception:
+            had_error = True
+            summary_prices = None
+            print(f"[resumo] ERRO ao ler os preços:\n{traceback.format_exc()}")
+        send_message(build_weekly_weekend_summary(summary_prices, per_user_counts, buying_cutoff))
 
     if had_error:
         sys.exit(1)

@@ -1,8 +1,7 @@
 """Fatia D1 (12/08/2026): resumo semanal do Telegram passa a respeitar a
 janela de compra (fins de semana >= corte) — as duas listas ("Mais baratas
 agora"/"Mais próximas") e o aviso de fallback quando a leitura do corte
-degrada. `build_weekly_weekend_summary` recorta pela `outbound_date` do
-próprio report (ida ou volta, sempre a âncora do fim de semana).
+degrada. O recorte do resumo semanal é feito por main.py (`pending_legs`).
 
 E7-7 (05/09/2026): o cabeçalho passou a trazer UMA LINHA DE PROGRESSO POR
 USUÁRIO (`per_user`, no lugar do par `total`/`purchased`), porque cada um
@@ -22,11 +21,8 @@ import telegram_notifier as tn  # noqa: E402
 CUTOFF = "2027-01-29"
 
 
-def report(outbound_date: str, direction: str, price: float) -> dict:
-    return {
-        "status": "ok", "outbound_date": outbound_date, "direction": direction,
-        "price": price,
-    }
+def report(day: str, direction: str, price: float) -> dict:
+    return {"date": day, "direction": direction, "price": price}
 
 
 def counts(label: str, purchased: int, total: int) -> dict:
@@ -37,49 +33,27 @@ ONE_USER = [counts("Elton", 0, 90)]
 
 
 class BuildWeeklyWeekendSummaryTest(unittest.TestCase):
-    def test_legs_before_cutoff_are_excluded_from_both_lists(self):
-        reports = [
-            report("2026-09-04", "outbound", 300.0),
-            report("2026-12-25", "return", 425.0),
-        ]
-        msg = tn.build_weekly_weekend_summary(reports, ONE_USER, CUTOFF)
-        self.assertNotIn("04/09/2026", msg)
-        self.assertNotIn("25/12/2026", msg)
+    def test_lists_use_the_flight_date_and_say_the_rule(self):
+        msg = tn.build_weekly_weekend_summary(
+            [report("2027-07-04", "return", 1361.0), report("2027-07-02", "outbound", 1450.5)], ONE_USER, CUTOFF)
+        cheapest, nearest = msg.split("Mais próximas")
+        self.assertIn("· 04/07/2027 (volta): R$ 1.361,00\n· 02/07/2027 (ida): R$ 1.450,50", cheapest)
+        self.assertIn("· 02/07/2027 (ida): R$ 1.450,50\n· 04/07/2027 (volta): R$ 1.361,00", nearest)
+        self.assertIn("visto há menos de 24h. Ida a partir das 15h, volta no domingo", msg)
 
-    def test_legs_on_or_after_cutoff_appear_in_both_lists(self):
-        reports = [
-            report("2027-01-29", "outbound", 280.0),
-            report("2027-02-05", "return", 260.0),
-        ]
-        msg = tn.build_weekly_weekend_summary(reports, ONE_USER, CUTOFF)
-        self.assertIn("29/01/2027", msg)
-        self.assertIn("05/02/2027", msg)
-
-    def test_cutoff_exactly_on_outbound_date_is_included(self):
-        reports = [report(CUTOFF, "outbound", 300.0)]
-        msg = tn.build_weekly_weekend_summary(reports, ONE_USER, CUTOFF)
-        self.assertIn("29/01/2027", msg)
+    def test_each_list_has_at_most_ten(self):
+        msg = tn.build_weekly_weekend_summary(
+            [report(f"2027-07-{d:02}", "outbound", 300.0 + d) for d in range(1, 16)], ONE_USER, CUTOFF)
+        self.assertEqual(msg.count("(ida)"), 20)
 
     def test_buying_window_line_shows_cutoff(self):
         msg = tn.build_weekly_weekend_summary([], ONE_USER, CUTOFF)
         self.assertIn("Janela de compra a partir de 29/01/2027", msg)
 
-    def test_empty_state_explains_the_window_not_a_failure(self):
-        # Todas as pernas checadas hoje são antes do corte -> lista filtrada
-        # fica vazia, mesmo com reports não vazios.
-        reports = [report("2026-09-04", "outbound", 300.0)]
-        msg = tn.build_weekly_weekend_summary(reports, ONE_USER, CUTOFF)
-        self.assertIn("janela de compra", msg)
-        self.assertNotIn("Sem preços coletados ainda esta semana", msg)
-
-    def test_only_ok_status_reports_are_considered(self):
-        reports = [
-            {"status": "no_data", "outbound_date": "2027-02-05", "direction": "outbound"},
-            report("2027-02-05", "return", 260.0),
-        ]
-        msg = tn.build_weekly_weekend_summary(reports, ONE_USER, CUTOFF)
-        # só a linha 'ok' aparece com preço
-        self.assertIn("R$ 260.00", msg)
+    def test_no_price_and_failed_read_are_different_messages(self):
+        self.assertIn("Nenhuma perna pendente com preço de menos de 24h",
+                      tn.build_weekly_weekend_summary([], ONE_USER, CUTOFF))
+        self.assertIn("Não foi possível ler os preços", tn.build_weekly_weekend_summary(None, ONE_USER, CUTOFF))
 
     # --- E7-7 (05/09/2026): progresso por usuário -------------------------
 
@@ -117,7 +91,7 @@ class BuildWeeklyWeekendSummaryTest(unittest.TestCase):
         reports = [report("2027-02-05", "outbound", 260.0)]
         msg = tn.build_weekly_weekend_summary(reports, per_user, CUTOFF)
         self.assertEqual(msg.count("Mais baratas agora"), 1)
-        self.assertEqual(msg.count("R$ 260.00"), 2)  # uma vez em cada lista
+        self.assertEqual(msg.count("R$ 260,00"), 2)  # uma vez em cada lista
 
 
 class BuildBuyingCutoffFallbackMessageTest(unittest.TestCase):

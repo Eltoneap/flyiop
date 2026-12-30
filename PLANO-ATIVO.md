@@ -2601,5 +2601,7 @@ sobre domingo e segunda.
   Dashboard, o outro trecho conta como coberto. O total não muda.
 - **Limite conhecido:** o `fli` (reserva, desligado) não filtra horário na ida. Ver
   isso antes de religá-lo.
-- **Limite conhecido:** o resumo de segunda no Telegram ainda lista preços da
-  Travelpayouts de qualquer horário.
+- **Resumo de segunda no Telegram:** usa o mesmo preço do site (SerpApi de menos
+  de 24h, só pernas pendentes), com a data do voo, sem consulta nova. Perna sem
+  preço assim fica fora. Implementado em 30/12/2026, primeiro envio ainda não
+  verificado (segunda, 04/01/2027).

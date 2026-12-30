@@ -741,6 +741,77 @@ class QuietNightTest(SweepCase):
         self.assertEqual(len(self.main_round(self.NIGHT, [report])), 1)
 
 
+class MondaySummaryTest(unittest.TestCase):
+    """Resumo de segunda: o preço do site, sem consulta nova."""
+
+    MONDAY = "2027-01-04"
+
+    def summary(self, rows, legs, read_error=None, sweep_hours_ago=1):
+        """Roda o main.py numa segunda; devolve a mensagem do resumo."""
+        now = datetime.now(timezone.utc)
+        seen = now - timedelta(hours=sweep_hours_ago)
+        table = [grid_row(*r[:4], seen=seen) | {"source": r[4] if len(r) > 4 else "serpapi"} for r in rows]
+
+        def read_grid(dates, since, source):  # os filtros que o banco aplica
+            if read_error:
+                raise read_error
+            return [r for r in table if r["flight_date"] in dates and r["source"] == source
+                    and datetime.fromisoformat(r["swept_at"]) >= datetime.fromisoformat(since)]
+
+        # Preço da Travelpayouts, mais barato e de manhã: não pode aparecer.
+        cache = {"leg": OUT, "status": "ok", "source": "cache", "should_alert": False, "price": 111.0,
+                 "direction": "outbound", "outbound_date": OUT["outbound_date"], "per_user": []}
+        network = FakeNetwork(response({}))
+        with network.patched(), \
+             patch("main.is_quiet_hour", return_value=True), \
+             patch("main.get_routes", return_value=[]), \
+             patch("main.get_all_settings", return_value=[{"user_id": "user-a", "display_name": "Elton"}]), \
+             patch("main.get_system_config", return_value=dict(CONFIG)), \
+             patch("main.current_brt_date", return_value=self.MONDAY), \
+             patch("main.get_weekend_scrape_state", return_value=dict(MainFlowTest.STATE)), \
+             patch("main.set_weekend_scrape_state"), \
+             patch("main.LEG_LOAD_DIAGNOSTICS", {"degraded_no_settings": False}), \
+             patch("main.process_all_weekend_legs", return_value=[cache]), \
+             patch("main.get_active_legs", return_value=legs), \
+             patch("main.update_weekend_leg"), \
+             patch("main.get_weekend_leg_counts", return_value={"user-a": (90, 43)}), \
+             patch("serpapi_check.get_weekend_radar_grid_for_dates", side_effect=read_grid), \
+             patch("main.send_message") as send, \
+             contextlib.redirect_stdout(io.StringIO()):
+            try:
+                main.main()
+                self.failed = False
+            except SystemExit:
+                self.failed = True
+        self.assertEqual(network.queries, [])
+        text, = [c.args[0] for c in send.call_args_list]
+        self.assertNotIn("111", text)
+        self.assertIn("Elton: 43 de 90 pernas compradas", text)
+        return text
+
+    def test_site_price_only_for_pending_legs(self):
+        before_cutoff, = [leg for leg in weekend_legs(date(2027, 1, 22), date(2027, 1, 22)) if leg["direction"] == "outbound"]
+        text = self.summary([
+            ("GIG", "BSB", "2027-07-02", 361), ("SDU", "BSB", "2027-07-02", 350),
+            ("BSB", "GIG", "2027-07-04", 420), ("BSB", "GIG", "2027-07-05", 90),  # segunda
+            ("GIG", "BSB", "2027-07-09", 80, "serpapi_sem_horario"), ("GIG", "BSB", "2027-07-16", 70, "fli"),
+            ("GIG", "BSB", "2027-07-23", 60),  # comprada: não está nas pernas ativas
+            ("GIG", "BSB", "2027-01-22", 50),  # antes do corte
+        ], [OUT, BACK, JULY_ON[2], JULY_ON[4], before_cutoff])
+        self.assertEqual([line for line in text.splitlines() if line.startswith("·")],
+                         ["· 02/07/2027 (ida): R$ 350,00", "· 04/07/2027 (volta): R$ 420,00"] * 2)
+        self.assertFalse(self.failed)
+
+    def test_price_with_24h_or_more_is_out(self):
+        rows = [("GIG", "BSB", "2027-07-02", 361)]
+        self.assertIn("361", self.summary(rows, [OUT], sweep_hours_ago=23.9))
+        self.assertIn("Nenhuma perna pendente com preço", self.summary(rows, [OUT], sweep_hours_ago=24.1))
+
+    def test_failed_read_still_sends_the_progress_and_marks_the_run(self):
+        self.assertIn("Não foi possível ler os preços", self.summary([], [OUT], read_error=RuntimeError("500")))
+        self.assertTrue(self.failed)
+
+
 class LatestSweepTest(unittest.TestCase):
     def test_newest_per_route(self):
         old, new = NOW - timedelta(hours=12), NOW

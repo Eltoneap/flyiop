@@ -764,6 +764,8 @@ class WeeklySummaryPerUserTest(unittest.TestCase):
              patch("main.date") as mock_date, \
              patch("main.send_message") as mock_send, \
              patch("main.get_weekend_leg_counts", return_value=counts) as mock_counts, \
+             patch("main.get_active_legs", return_value=[]), \
+             patch("main.load_direct_grid", return_value=[]), \
              patch("main.build_weekly_weekend_summary",
                    side_effect=lambda _reports, per_user, _cutoff:
                        "resumo:" + ",".join(f"{u['label']}={u['purchased']}/{u['total']}"
