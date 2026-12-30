@@ -1,5 +1,5 @@
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 
@@ -253,6 +253,40 @@ def build_weekend_alert_message(report: dict, decision: dict, who: str | None,
         lines.append(f'🔗 <a href="{gf}">Google Flights</a> · <a href="{av}">conferência de preço (em USD)</a>')
 
     return "\n".join(lines)
+
+
+UNCONFIRMED_ITEMS_PER_MESSAGE = 15  # o Telegram recusa mensagem acima de 4.096 caracteres
+
+
+def _brt_datetime(iso_datetime: str) -> str:
+    """'2026-12-30T17:05:00+00:00' -> '30/12 às 14:05' (Brasília)."""
+    seen = datetime.fromisoformat(iso_datetime.replace("Z", "+00:00"))
+    return (seen.astimezone(timezone.utc) - timedelta(hours=3)).strftime("%d/%m às %H:%M")
+
+
+def build_unconfirmed_alert_messages(items: list[dict]) -> list[str]:
+    """Preço do radar abaixo do teto que não deu para confirmar (30/12/2026).
+    Todas as pernas da rodada vão numa mensagem só; ela só se divide se passar
+    do tamanho que o Telegram aceita.
+
+    items: saída de weekends.evaluate_unconfirmed_alert, com `who` (nome) em
+    cada usuário."""
+    messages = []
+    for start in range(0, len(items), UNCONFIRMED_ITEMS_PER_MESSAGE):
+        parts = ["⚠️ <b>NÃO CONFIRMADO: confira no site antes de comprar</b>"]
+        for item in items[start:start + UNCONFIRMED_ITEMS_PER_MESSAGE]:
+            direction = "Ida" if item["direction"] == "outbound" else "Volta"
+            airport = item["origin"] if item["direction"] == "outbound" else item["destination"]
+            link = google_flights_link(item["origin"], item["destination"], item["date"])
+            ceilings = " · ".join(f"{u['who']}: teto R$ {u['ceiling']:.0f}" for u in item["users"])
+            parts.append(
+                f"<b>{direction} {format_date_br(item['date'])}: R$ {item['price']:.2f}</b>\n"
+                f"👤 {ceilings}\n"
+                f"📍 {airport} · 🕐 visto em {_brt_datetime(item['seen_at'])}\n"
+                f'🔗 <a href="{link}">Google Flights</a>'
+            )
+        messages.append("\n\n".join(parts))
+    return messages
 
 
 def build_weekly_weekend_summary(weekend_reports: list[dict], per_user: list[dict], cutoff: str) -> str:

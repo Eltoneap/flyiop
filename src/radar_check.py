@@ -25,8 +25,10 @@ Kill-switch PRÓPRIO (`system_config.radar_enabled`), separado de
 
 Regras não-negociáveis, as mesmas de sempre (`CLAUDE.md`): sequencial,
 espaçado, sem proxy, sem evasão. Se a fonte bloquear (ou o volume de dados
-cair de forma suspeita em relação ao histórico), o radar recua e avisa —
-nunca contorna.
+cair a zero em blocos seguidos), o radar recua e avisa — nunca contorna.
+
+Desde 30/12/2026 consulta só blocos com perna pendente de compra, em rodadas
+pequenas que continuam de onde a anterior parou (`run_sweep`).
 """
 import sys
 import time
@@ -36,50 +38,63 @@ from datetime import date, datetime, timedelta, timezone
 from fli.models import Airport, DateSearchFilters, FlightSegment, PassengerInfo, SeatType, TripType
 from fli.search.dates import SearchDates
 
+from google_query import QueryRefused, single_access
 from live_check import leg_travel_date
 from scrape_schedule import current_brt_date
 from supabase_client import (
     DEFAULT_SYSTEM_CONFIG,
-    get_radar_sweep_state,
+    RADAR_ROUND_STATE_KEY,
+    config_int,
+    get_json_state,
+    get_recent_radar_confirmations,
     get_system_config,
     get_weekend_radar_grid_for_dates,
-    get_weekend_radar_grid_known_count,
-    set_radar_sweep_state,
+    insert_weekend_radar_readings,
+    set_json_state,
     upsert_weekend_radar_grid,
 )
 from telegram_notifier import build_radar_anomaly_message, send_message
-from weekends import BSB, GIG, SDU
+from weekends import BSB, GIG, SDU, date_candidates, get_active_legs, pending_legs, resolve_buying_cutoff
 
 RADAR_WINDOW_DAYS = 305  # teto real da SearchDates (Etapa 0) — além disso degrada pra vazio, não é buraco corrigível
 RADAR_BLOCK_DAYS = SearchDates.MAX_DAYS_PER_SEARCH  # 61 — nunca pedir intervalo maior que isso numa chamada só
 RADAR_DELAY_SECONDS = 2.5  # mesmo espaçamento de live_check.py
 RADAR_GRID_MAX_AGE_HOURS = 24  # grade mais velha que isso é tratada como morta pelo gatilho de precisão
+RECONFIRM_HOURS = 24  # não reconfirma preço que o radar não viu cair
 PRECISION_DIVERGENCE_PCT = 5.0  # tolerância de log entre preço do radar e da precisão
-ANOMALY_MIN_KNOWN = 5  # amostra mínima de DATAS já conhecidas NUM BLOCO pro detector por-bloco opinar
-ANOMALY_DROP_RATIO = 0.5  # volume de hoje abaixo da metade do conhecido = suspeito
-# Amostra mínima de BLOCOS com histórico suficiente antes do detector de
-# varredura poder interromper por "100% anômalo até agora" — sem isso, o
-# primeiríssimo bloco anômalo do run (podendo ser 1 em 20) já derrubaria a
-# varredura inteira. Não veio explícito no prompt original; mesma cautela já
-# aplicada em live_check.py (MIN_SAMPLE_FOR_RATE_CHECK), reaplicada aqui por
-# analogia direta — registrar caso o usuário queira revisar o número.
-ANOMALY_MIN_BLOCKS_WITH_HISTORY = 3
+RADAR_MIN_BLOCK_DAYS = 7  # bloco cortado pelo alcance com menos dias que isto espera
+RADAR_MIN_RETRY_HOURS = 2  # bloco tentado há menos que isto fica fora da rodada
+RADAR_MAX_CONSECUTIVE_EMPTY = 3  # vazios seguidos que param a rodada
 RADAR_DIRECTIONS = ((GIG, BSB), (SDU, BSB), (BSB, GIG), (BSB, SDU))
 RADAR_CONFIG_URL = "https://eltoneap.github.io/flyiop/config.html"
 
 
-def date_blocks(start: date, end: date) -> list[tuple[date, date]]:
-    """Fatia [start, end] (inclusive dos dois lados) em blocos <=RADAR_BLOCK_DAYS
-    dias — é o que garante que SearchDates.search NUNCA aciona o
-    particionamento paralelo interno da lib (só entra em jogo quando o
-    intervalo PEDIDO numa única chamada passa do teto). Bloco final pode
-    ficar menor que o teto."""
+def pending_dates_by_direction(legs: list[dict], start: date, end: date) -> dict[tuple[str, str], list[date]]:
+    """{(origem, destino): datas de voo pendentes em [start, end]}, em ordem.
+    Volta conta domingo e segunda. GIG e SDU têm sempre as mesmas datas."""
+    by_direction: dict[tuple[str, str], set[date]] = {pair: set() for pair in RADAR_DIRECTIONS}
+    for leg in legs:
+        days = {date.fromisoformat(d) for _, d in date_candidates(leg)}
+        for pair in _radar_airports(leg["direction"]):
+            by_direction[pair] |= {d for d in days if start <= d <= end}
+    return {pair: sorted(days) for pair, days in by_direction.items()}
+
+
+def pending_blocks(dates: list[date], end: date) -> list[tuple[date, date]]:
+    """Blocos que cobrem todas as datas pendentes: cada um começa na primeira
+    data ainda descoberta e cobre até RADAR_BLOCK_DAYS dias (nunca mais, para a
+    lib não particionar em paralelo), sem passar de `end`, o alcance da fonte.
+
+    Bloco cortado pelo alcance com menos de RADAR_MIN_BLOCK_DAYS fica fora até
+    completar: tão curto, costuma voltar vazio e contaria como falha."""
     blocks = []
-    current = start
-    while current <= end:
-        block_end = min(current + timedelta(days=RADAR_BLOCK_DAYS - 1), end)
-        blocks.append((current, block_end))
-        current = block_end + timedelta(days=1)
+    covered_until = None
+    for day in dates:
+        if covered_until is not None and day <= covered_until:
+            continue
+        covered_until = min(day + timedelta(days=RADAR_BLOCK_DAYS - 1), end)
+        if (covered_until - day).days + 1 >= RADAR_MIN_BLOCK_DAYS:
+            blocks.append((day, covered_until))
     return blocks
 
 
@@ -87,6 +102,7 @@ def search_dates_block(origin: str, destination: str, from_d: date, to_d: date) 
     """1 chamada SearchDates pra um bloco <=61 dias. Best-effort: qualquer
     falha (sem resultado, exceção, timeout) vira None — mesmo contrato de
     check_live_price (live_check.py) — nunca derruba a varredura inteira."""
+    client = None
     try:
         segment = FlightSegment(
             departure_airport=[[getattr(Airport, origin), 0]],
@@ -101,22 +117,15 @@ def search_dates_block(origin: str, destination: str, from_d: date, to_d: date) 
             from_date=from_d.isoformat(),
             to_date=to_d.isoformat(),
         )
-        return SearchDates().search(filters, currency="BRL", language="pt-BR", country="BR")
+        search = SearchDates()
+        client = single_access(search)
+        results = search.search(filters, currency="BRL", language="pt-BR", country="BR")
+        if not results and client.refusal is not None:
+            print(f"[radar] RECUSADA {origin}→{destination} {from_d}..{to_d}: {QueryRefused(client.refusal)}")
+        return results
     except Exception:
         print(f"[radar] EXCEÇÃO em {origin}→{destination} {from_d}..{to_d}:\n{traceback.format_exc()}")
         return None
-
-
-def detect_block_anomaly(today_count: int, known_count: int) -> bool:
-    """Separa 'sempre vazio é normal' (known_count baixo, sem histórico pra
-    comparar) de 'ficou vazio de repente' (tinha histórico e sumiu, ou caiu
-    pela metade) — só opina com amostra mínima de datas já conhecidas pro
-    bloco. `known_count` DEVE ser medido ANTES do upsert da varredura de
-    hoje (radar_check.py:run_sweep) — medido depois, compararia a varredura
-    de hoje contra ela mesma e nunca dispararia."""
-    if known_count < ANOMALY_MIN_KNOWN:
-        return False
-    return today_count == 0 or today_count < known_count * ANOMALY_DROP_RATIO
 
 
 def _grid_rows(origin: str, destination: str, results: list | None, swept_at: str) -> list[dict]:
@@ -130,102 +139,133 @@ def _grid_rows(origin: str, destination: str, results: list | None, swept_at: st
     return rows
 
 
-def run_sweep(system_config: dict) -> dict:
-    """Varredura diária do radar. Kill-switch primeiro; depois cota do dia
-    (`radar_sweeps_per_day`, por-estado em bot_state, mesmo padrão de
-    get_weekend_scrape_state — sobrevive a atraso de disparo do cron);
-    depois 4 direções × ~5 blocos cada, sequencial e espaçado, com detector
-    de anomalia por bloco e detector de bloqueio da varredura inteira
-    (100% dos blocos com histórico vieram anômalos, com amostra mínima) —
-    interrompe e avisa no Telegram, nunca contorna.
+def _plan_round(legs: list[dict], attempts: dict, now: datetime, limit: int) -> tuple[list[dict], int]:
+    """(blocos desta rodada, total de blocos pendentes). Ordem: o tentado há
+    mais tempo primeiro (nunca tentado antes de todos), depois a data mais
+    próxima. É o que faz uma rodada continuar de onde a anterior parou.
 
-    Blocos gravados ANTES de uma interrupção continuam na grade (upsert é
-    por bloco, não transação única) — varredura parcial é estado normal,
-    tratado como qualquer outra ausência de dado por quem lê depois."""
+    A tentativa é lembrada POR DATA pendente, não por bloco: comprar uma perna
+    muda o início dos blocos, e a memória por bloco se perderia."""
+    today = date.fromisoformat(current_brt_date())
+    # A `fli` recusa data anterior a "hoje" em UTC, que vira às 21h de Brasília.
+    start = max(today, now.date())
+    end = today + timedelta(days=RADAR_WINDOW_DAYS)
+    too_recent = (now - timedelta(hours=RADAR_MIN_RETRY_HOURS)).isoformat()
+
+    blocks = []
+    total = 0
+    for (origin, destination), dates in pending_dates_by_direction(legs, start, end).items():
+        tried = attempts.get(f"{origin}-{destination}", {})
+        for from_d, to_d in pending_blocks(dates, end):
+            total += 1
+            days = [d.isoformat() for d in dates if from_d <= d <= to_d]
+            last_try = min(tried.get(d, "") for d in days)
+            if last_try <= too_recent:
+                blocks.append({"origin": origin, "destination": destination, "from": from_d, "to": to_d,
+                               "dates": days, "last_try": last_try})
+    blocks.sort(key=lambda b: (b["last_try"], b["from"]))
+    return blocks[:limit], total
+
+
+def _record_block(block: dict, results: list, swept_at: str) -> int:
+    """Grava a grade e o histórico das datas pendentes. As duas gravações são
+    independentes: falhar uma não perde a outra nem os próximos blocos."""
+    rows = _grid_rows(block["origin"], block["destination"], results, swept_at)
+    readings = [r for r in rows if r["flight_date"] in block["dates"]]
+    written = 0
+    for name, save, data in (("grade", upsert_weekend_radar_grid, rows),
+                             ("histórico", insert_weekend_radar_readings, readings)):
+        try:
+            save(data)
+            written = max(written, len(data))
+        except Exception:
+            print(f"[radar] FALHA ao gravar bloco ({name}):\n{traceback.format_exc()}")
+    return written
+
+
+def run_sweep(system_config: dict) -> dict:
+    """Uma rodada do radar (30/12/2026): só blocos com perna pendente de
+    compra, até `radar_blocks_per_round` por rodada e
+    `radar_daily_block_budget` por dia de Brasília, sequencial e espaçada.
+
+    O estado (contador do dia e hora da tentativa por data) é gravado ANTES de
+    cada consulta: rodada interrompida continua do bloco seguinte, e consulta
+    que não pôde ser contada não sai.
+
+    RADAR_MAX_CONSECUTIVE_EMPTY blocos vazios seguidos param a rodada, com
+    aviso no Telegram no máximo 1x por dia. Todo bloco com alguma data é
+    gravado, mesmo incompleto; vazio nunca apaga preço bom."""
     if not system_config.get("radar_enabled", False):
         print("[radar] kill-switch desligado (radar_enabled=false) — varredura não roda hoje")
         return {"ran": False, "reason": "kill_switch_off"}
 
     today_str = current_brt_date()
-    today_date = date.fromisoformat(today_str)
-    sweeps_per_day = int(system_config.get("radar_sweeps_per_day") or DEFAULT_SYSTEM_CONFIG["radar_sweeps_per_day"])
-
-    state = get_radar_sweep_state()
-    sweeps_today = state["sweeps_today"] if state["last_sweep_date"] == today_str else 0
-    if sweeps_today >= sweeps_per_day:
-        print(f"[radar] cota de {sweeps_per_day} varredura(s)/dia já cumprida hoje ({today_str}) — pulado")
+    state = get_json_state(RADAR_ROUND_STATE_KEY)
+    if state.get("date") != today_str:
+        state = {**state, "date": today_str, "queries": 0}
+    daily_budget = config_int(system_config, "radar_daily_block_budget")
+    left = daily_budget - state["queries"]
+    if left <= 0:
+        print(f"[radar] teto de {daily_budget} consultas do dia já atingido ({today_str}) — pulado")
         return {"ran": False, "reason": "quota_reached"}
 
-    end_date = today_date + timedelta(days=RADAR_WINDOW_DAYS)
-    blocks = date_blocks(today_date, end_date)
-    swept_at = datetime.now(timezone.utc).isoformat()
-    all_blocks = [(origin, destination, block) for origin, destination in RADAR_DIRECTIONS for block in blocks]
+    buying_cutoff, _ = resolve_buying_cutoff(system_config)
+    legs = pending_legs(get_active_legs(), buying_cutoff)
+    limit = min(config_int(system_config, "radar_blocks_per_round"), left)
+    blocks, total = _plan_round(legs, state.get("attempts", {}), datetime.now(timezone.utc), limit)
+    if not blocks:
+        print(f"[radar] nenhum bloco a consultar agora ({total} pendente(s) ao alcance)")
+        return {"ran": False, "reason": "nothing_pending"}
 
-    blocks_checked = 0
-    rows_written = 0
-    blocks_with_history = 0
-    anomalous_with_history = 0
+    # Só as datas ainda pendentes seguem na memória: o estado não cresce.
+    wanted = {d for leg in legs for _, d in date_candidates(leg)}
+    attempts = {
+        direction: {d: at for d, at in days.items() if d in wanted}
+        for direction, days in state.get("attempts", {}).items()
+    }
+    state["attempts"] = attempts
+
+    checked = rows_written = consecutive_empty = 0
     blocked = False
-
-    for i, (origin, destination, (from_d, to_d)) in enumerate(all_blocks):
-        if i > 0:
+    for block in blocks:
+        if checked > 0:
             time.sleep(RADAR_DELAY_SECONDS)
+        swept_at = datetime.now(timezone.utc).isoformat()
+        attempts.setdefault(f"{block['origin']}-{block['destination']}", {}).update(
+            dict.fromkeys(block["dates"], swept_at)
+        )
+        state["queries"] += 1
+        set_json_state(RADAR_ROUND_STATE_KEY, state)
 
-        known_count = get_weekend_radar_grid_known_count(origin, destination, from_d.isoformat(), to_d.isoformat())
-        results = search_dates_block(origin, destination, from_d, to_d)
-        blocks_checked += 1
-        today_count = len(results) if results else 0
-
-        has_history = known_count >= ANOMALY_MIN_KNOWN
-        anomalous = has_history and detect_block_anomaly(today_count, known_count)
-        if has_history:
-            blocks_with_history += 1
-            if anomalous:
-                anomalous_with_history += 1
-
-        if anomalous:
-            # Bloco anômalo isolado: nunca sobrescreve dado bom que já
-            # existia com um resultado suspeito — só linha de log.
-            print(
-                f"[radar] ANOMALIA {origin}→{destination} {from_d}..{to_d}: "
-                f"hoje {today_count} datas, conhecido {known_count} — não gravado"
-            )
-        else:
-            rows = _grid_rows(origin, destination, results, swept_at)
-            if rows:
-                upsert_weekend_radar_grid(rows)
-                rows_written += len(rows)
-            print(f"[radar] {origin}→{destination} {from_d}..{to_d}: {today_count} datas com preço")
-
-        if (
-            blocks_with_history >= ANOMALY_MIN_BLOCKS_WITH_HISTORY
-            and anomalous_with_history == blocks_with_history
-        ):
+        results = search_dates_block(block["origin"], block["destination"], block["from"], block["to"]) or []
+        checked += 1
+        print(f"[radar] {block['origin']}→{block['destination']} {block['from']}..{block['to']}: "
+              f"{len(results)} datas com preço")
+        if results:
+            consecutive_empty = 0
+            rows_written += _record_block(block, results, swept_at)
+            continue
+        consecutive_empty += 1
+        if consecutive_empty >= RADAR_MAX_CONSECUTIVE_EMPTY:
             blocked = True
-            print(
-                f"[radar] bloqueio detectado (100% dos {blocks_with_history} blocos com histórico "
-                f"vieram anômalos) após {blocks_checked}/{len(all_blocks)} blocos — varredura interrompida"
-            )
+            print(f"[radar] {consecutive_empty} blocos vazios seguidos — rodada interrompida")
             break
 
     print(
-        f"[radar] varredura concluída: {blocks_checked}/{len(all_blocks)} blocos consultados, "
-        f"{rows_written} linhas gravadas, {anomalous_with_history}/{blocks_with_history} "
-        "blocos com histórico deram anomalia" + (" — BLOQUEADO" if blocked else "")
+        f"[radar] rodada concluída: {checked}/{len(blocks)} blocos ({total} pendentes ao alcance), "
+        f"{rows_written} linhas gravadas, {state['queries']}/{daily_budget} consultas hoje"
+        + (" — PAROU POR VAZIOS" if blocked else "")
     )
 
-    if blocked:
+    if blocked and state.get("alert_date") != today_str:
         send_message(build_radar_anomaly_message({
-            "blocks_checked": blocks_checked, "blocks_total": len(all_blocks),
-            "anomalous_blocks": anomalous_with_history, "config_url": RADAR_CONFIG_URL,
+            "blocks_checked": checked, "blocks_total": len(blocks),
+            "anomalous_blocks": consecutive_empty, "config_url": RADAR_CONFIG_URL,
         }))
+        state["alert_date"] = today_str
+        set_json_state(RADAR_ROUND_STATE_KEY, state)
 
-    set_radar_sweep_state(last_sweep_date=today_str, sweeps_today=sweeps_today + 1)
-
-    return {
-        "ran": True, "blocked": blocked, "blocks_checked": blocks_checked,
-        "rows_written": rows_written, "anomalous_blocks": anomalous_with_history,
-    }
+    return {"ran": True, "blocked": blocked, "blocks_checked": checked, "rows_written": rows_written}
 
 
 # ----------------------------------------------------------------------------
@@ -242,53 +282,11 @@ def _radar_airports(direction: str) -> tuple[tuple[str, str], tuple[str, str]]:
     return (BSB, GIG), (BSB, SDU)
 
 
-def _grid_index(grid: list[dict]) -> dict[tuple[str, str, str], float]:
-    """{(origin, destination, flight_date): menor preço} — extraído para uso
-    comum de select_precision_candidates e resolve_radar_leg_prices (Fatia 2,
-    04/09/2026): as duas casam perna×grade pela MESMA regra (GIG e SDU
-    competem, o menor vence), e só divergem no que fazem depois do preço
-    achado (selecionar candidata de precisão vs. gravar preço de tela)."""
-    grid_by_key: dict[tuple[str, str, str], float] = {}
-    for row in grid:
-        key = (row["origin"], row["destination"], row["flight_date"])
-        price = float(row["price"])
-        if key not in grid_by_key or price < grid_by_key[key]:
-            grid_by_key[key] = price
-    return grid_by_key
-
-
-def _priced_leg(leg: dict, grid_by_key: dict[tuple[str, str, str], float],
-                travel_date_str: str) -> tuple[str, str, float] | None:
-    """(radar_origin, radar_destination, radar_price) pra 1 perna numa data —
-    o menor preço entre os dois aeroportos do Rio na direção certa, se a
-    grade tiver pelo menos um dos dois. None se a grade não tem preço pra
-    nenhum dos dois nessa data exata."""
-    airport_pairs = _radar_airports(leg["direction"])
-    priced_pairs = [
-        (origin, destination, grid_by_key[(origin, destination, travel_date_str)])
-        for origin, destination in airport_pairs
-        if (origin, destination, travel_date_str) in grid_by_key
-    ]
-    if not priced_pairs:
-        return None
-    return min(priced_pairs, key=lambda p: p[2])
-
-
 def _grid_index_with_swept_at(grid: list[dict]) -> dict[tuple[str, str, str], tuple[float, str | None]]:
-    """Como _grid_index, mas carrega junto o `swept_at` da linha vencedora —
-    resolve_radar_leg_prices precisa da idade REAL de cada preço na grade
-    (`weekend_radar_grid.swept_at`, gravado por linha em
-    `radar_check.run_sweep`/`_grid_rows`), não do horário do run que a lê.
-    Correção pedida na revisão de 04/09/2026: gravar `datetime.now()` no
-    lugar carimbava um preço com até `RADAR_GRID_MAX_AGE_HOURS` de idade
-    como "agora" — e como o frontend escolhe o número principal pelo MAIS
-    RECENTE entre radar e confirmado, um radar_price velho passava a
-    ganhar de um confirmado genuinamente mais novo.
-
-    Função SEPARADA de `_grid_index` (não parametrizada por um flag), de
-    propósito: `select_precision_candidates` nunca precisou de swept_at, e
-    suas fixtures de teste não carregam essa chave — fundir as duas faria
-    `_grid_index` exigir uma chave que metade dos chamadores não tem."""
+    """{(origin, destination, flight_date): (menor preço, swept_at da linha)}.
+    O `swept_at` é a idade REAL do preço, não o horário do run que lê a grade:
+    carimbar "agora" fazia um radar_price velho ganhar de um confirmado mais
+    novo na tela (correção de 04/09/2026)."""
     grid_by_key: dict[tuple[str, str, str], tuple[float, str | None]] = {}
     for row in grid:
         key = (row["origin"], row["destination"], row["flight_date"])
@@ -300,8 +298,9 @@ def _grid_index_with_swept_at(grid: list[dict]) -> dict[tuple[str, str, str], tu
 
 def _priced_leg_with_swept_at(leg: dict, grid_by_key: dict[tuple[str, str, str], tuple[float, str | None]],
                               travel_date_str: str) -> tuple[str, str, float, str | None] | None:
-    """Como _priced_leg, mas devolve também o swept_at da linha vencedora —
-    ver _grid_index_with_swept_at."""
+    """(origem, destino, preço, swept_at) do menor preço entre os dois
+    aeroportos do Rio na direção certa, naquela data exata. None se a grade não
+    tem nenhum dos dois."""
     airport_pairs = _radar_airports(leg["direction"])
     priced_pairs = [
         (origin, destination, *grid_by_key[(origin, destination, travel_date_str)])
@@ -323,7 +322,7 @@ def _leg_airport(leg: dict, radar_origin: str, radar_destination: str) -> str:
     return radar_origin if leg["direction"] == "outbound" else radar_destination
 
 
-def select_precision_candidates(legs: list[dict], grid: list[dict], today: date, max_per_run: int) -> list[dict]:
+def select_precision_candidates(legs: list[dict], grid: list[dict], today: date) -> list[dict]:
     """Pura, sem I/O. Regras (decisão 2 do prompt, fechadas na revisão desta
     sessão):
 
@@ -341,14 +340,15 @@ def select_precision_candidates(legs: list[dict], grid: list[dict], today: date,
       não abs(). Sem teto (max_ceiling None, só gatilho por lowest_seen):
       gap = +inf, desempata por último — mesmo padrão de price_gap em
       live_check.py:select_batch;
-    - corte em max_per_run.
+    - sem corte: o limite por rodada é de quem confirma, que precisa das que
+      sobraram para o alerta não confirmado (30/12/2026).
 
     Perna de volta é avaliada só na data de leg_travel_date (variante
     corrente, ou domingo por default) — domingo E segunda não é escopo desta
     fatia, embora a grade já tenha os dois preços gravados (achado da Etapa
     0), disponíveis pra uso futuro sem trabalho extra de coleta."""
     window_end = today + timedelta(days=RADAR_WINDOW_DAYS)
-    grid_by_key = _grid_index(grid)
+    grid_by_key = _grid_index_with_swept_at(grid)
 
     candidates = []
     for leg in legs:
@@ -360,10 +360,10 @@ def select_precision_candidates(legs: list[dict], grid: list[dict], today: date,
         if not (today <= travel_date <= window_end):
             continue
 
-        priced = _priced_leg(leg, grid_by_key, travel_date_str)
+        priced = _priced_leg_with_swept_at(leg, grid_by_key, travel_date_str)
         if priced is None:
             continue
-        radar_origin, radar_destination, radar_price = priced
+        radar_origin, radar_destination, radar_price, radar_seen_at = priced
 
         ceilings = [c for c in (leg.get("ceilings_by_user") or {}).values() if c is not None]
         max_ceiling = max(float(c) for c in ceilings) if ceilings else None
@@ -383,21 +383,22 @@ def select_precision_candidates(legs: list[dict], grid: list[dict], today: date,
             "radar_price": radar_price,
             "radar_origin": radar_origin,
             "radar_destination": radar_destination,
+            "radar_airport": _leg_airport(leg, radar_origin, radar_destination),
+            "radar_seen_at": radar_seen_at,
             "max_ceiling": max_ceiling,
             "gap": gap,
         })
 
     candidates.sort(key=lambda c: c["gap"])
-    return candidates[:max_per_run]
+    return candidates
 
 
 def load_radar_grid_for_legs(legs: list[dict]) -> tuple[date, list[dict]]:
     """Lê weekend_radar_grid (só linhas dentro de RADAR_GRID_MAX_AGE_HOURS —
     grade mais velha é tratada como morta) pras datas das pernas dadas.
-    Devolve (today, grid) — extraído de load_radar_candidates (Fatia 2,
-    04/09/2026) pra main.py reusar a MESMA leitura tanto pra gravar
-    radar_price em TODA perna dentro do alcance quanto pra selecionar
-    candidatas de precisão, sem consulta duplicada à grade."""
+    Devolve (today, grid): main.py usa a MESMA leitura pra gravar radar_price
+    em toda perna dentro do alcance e pra selecionar as candidatas à
+    confirmação (Fatia 2, 04/09/2026)."""
     today = date.fromisoformat(current_brt_date())
     dates = [leg_travel_date(leg) for leg in legs]
     since_iso = (datetime.now(timezone.utc) - timedelta(hours=RADAR_GRID_MAX_AGE_HOURS)).isoformat()
@@ -405,19 +406,41 @@ def load_radar_grid_for_legs(legs: list[dict]) -> tuple[date, list[dict]]:
     return today, grid
 
 
-def load_radar_candidates(system_config: dict, legs: list[dict],
-                          today: date | None = None, grid: list[dict] | None = None) -> list[dict]:
-    """Delega à seleção pura (select_precision_candidates). Aceita
-    `today`/`grid` já carregados — main.py passa os dela pra reusar a MESMA
-    leitura de load_radar_grid_for_legs feita pra gravar radar_price em
-    todas as pernas (Fatia 2); sem eles, carrega do zero (comportamento
-    idêntico ao de antes desta fatia)."""
-    max_per_run = int(
-        system_config.get("radar_precision_max_per_run") or DEFAULT_SYSTEM_CONFIG["radar_precision_max_per_run"]
-    )
-    if today is None or grid is None:
-        today, grid = load_radar_grid_for_legs(legs)
-    return select_precision_candidates(legs, grid, today, max_per_run)
+def prioritize_candidates(candidates: list[dict], recent: list[dict]) -> list[dict]:
+    """Ordem de confirmação, dado o que já foi tentado nas últimas
+    RECONFIRM_HOURS (`weekend_radar_precision_log`). Pura:
+
+    - já confirmada com preço, no mesmo aeroporto e data, e o radar não caiu
+      desde então: sai da lista, a resposta já é conhecida;
+    - já tentada sem resposta: vai para o fim, para as que ainda não tiveram
+      vez não ficarem sempre atrás das mesmas.
+
+    Mantém a ordem recebida (maior folga primeiro) dentro de cada grupo."""
+    confirmed: dict[tuple, float] = {}
+    tried = set()
+    for row in recent:
+        key = (row["leg_id"], row["travel_date"], row["radar_airport"])
+        if row["precision_status"] == "ok":
+            confirmed[key] = min(float(row["radar_price"]), confirmed.get(key, float("inf")))
+        else:
+            tried.add(key)
+
+    def key_of(candidate: dict) -> tuple:
+        return candidate["leg"]["id"], candidate["travel_date"], candidate["radar_airport"]
+
+    pending = [c for c in candidates if c["radar_price"] < confirmed.get(key_of(c), float("inf"))]
+    return sorted(pending, key=lambda c: key_of(c) in tried)
+
+
+def load_radar_candidates(legs: list[dict], today: date, grid: list[dict]) -> list[dict]:
+    """Todas as candidatas à confirmação, em ordem. Sem corte: quem confirma
+    (main.confirm_radar_candidates) aplica os limites e precisa saber quais
+    sobraram."""
+    candidates = select_precision_candidates(legs, grid, today)
+    if not candidates:
+        return []
+    since = (datetime.now(timezone.utc) - timedelta(hours=RECONFIRM_HOURS)).isoformat()
+    return prioritize_candidates(candidates, get_recent_radar_confirmations(since))
 
 
 def resolve_radar_leg_prices(legs: list[dict], grid: list[dict], today: date) -> list[dict]:
@@ -476,6 +499,9 @@ def log_precision_divergence(candidate: dict, report: dict) -> None:
     label = f"{candidate['radar_origin']}→{candidate['radar_destination']} {candidate['travel_date']}"
     radar_price = candidate["radar_price"]
 
+    if report.get("refused"):
+        print(f"[radar] CONFIRMAÇÃO RECUSADA {label}  radar R$ {radar_price:.2f} → {report['refused']}")
+        return
     if report.get("status") != "ok":
         print(f"[radar] DIVERGÊNCIA VAZIA  {label}  radar R$ {radar_price:.2f} → precisão sem resultado")
         return
@@ -528,7 +554,8 @@ def build_precision_comparison_row(candidate: dict, report: dict, checked_at: st
         "travel_date": candidate["travel_date"],
         "radar_price": candidate["radar_price"],
         "radar_airport": _leg_airport(leg, candidate["radar_origin"], candidate["radar_destination"]),
-        "precision_status": status,
+        # 'refused' (30/12/2026): o Google recusou, não é "sem voo" ('no_data').
+        "precision_status": "refused" if report.get("refused") else status,
         "precision_price": precision_price,
         "precision_airport": precision_airport,
         "precision_transfers": precision_transfers,

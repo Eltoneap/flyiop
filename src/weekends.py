@@ -46,6 +46,7 @@ from supabase_client import (
     get_all_weekend_legs,
     get_effective_leg_state,
     get_last_weekend_leg_alert,
+    get_lowest_unconfirmed_alert_price,
     get_monitoring_weekends,
     get_weekend_leg_price_history,
     insert_weekend_leg_price,
@@ -87,6 +88,14 @@ def resolve_buying_cutoff(settings: dict) -> tuple[str, bool]:
     if isinstance(value, str) and value:
         return value, False
     return BUYING_CUTOFF_FALLBACK, True
+
+
+def pending_legs(legs: list[dict], buying_cutoff: str) -> list[dict]:
+    """Das pernas ativas (`get_active_legs` já tira compradas e dispensadas),
+    só as de fim de semana que você ainda pode comprar: a partir do corte da
+    janela de compra. É o que o radar, a confirmação e o lote ao vivo consultam
+    (30/12/2026). As anteriores ao corte seguem só na Travelpayouts."""
+    return [leg for leg in legs if leg["outbound_date"] >= buying_cutoff]
 
 
 def cheapest_entry(entries: list[dict]) -> dict | None:
@@ -555,6 +564,73 @@ def evaluate_and_record_leg_price(leg: dict, system_settings: dict, settings_by_
         # nunca deixar um report suprimido (radar, regime 'metadata') vencer um
         # report alertável de verdade no dedupe da mesma perna no mesmo run.
         "alert_suppressed": False,
+    }
+
+
+UNCONFIRMED_MAX_AGE_HOURS = 24
+
+
+def evaluate_unconfirmed_alert(candidate: dict, system_settings: dict,
+                               settings_by_user: dict[str, dict]) -> dict | None:
+    """Alerta NÃO CONFIRMADO (decisão do Elton, 30/12/2026): o radar viu preço
+    abaixo do teto, mas a confirmação veio vazia, foi recusada ou não chegou a
+    ser tentada porque a rodada parou.
+
+    Não altera preço nenhum da perna. Devolve o que a mensagem precisa e a
+    lista de usuários a avisar, ou None. Por usuário, só avisa se:
+    - o preço está abaixo ou igual ao teto dele (queda sem bater o teto não
+      gera este alerta);
+    - é menor que o menor já avisado como não confirmado nos últimos 7 dias
+      (`UNCONFIRMED_REPEAT_WINDOW_DAYS`);
+    - não há alerta de teto confirmado ainda dentro do intervalo de repetição.
+    Valem também a janela de compra e o filtro de preço suspeito."""
+    leg = candidate["leg"]
+    price = float(candidate["radar_price"])
+    label = f"{candidate['radar_origin']}→{candidate['radar_destination']} {candidate['travel_date']}"
+
+    seen_at = candidate.get("radar_seen_at")
+    if not seen_at:
+        return None
+    age = datetime.now(timezone.utc) - datetime.fromisoformat(seen_at.replace("Z", "+00:00"))
+    if age >= timedelta(hours=UNCONFIRMED_MAX_AGE_HOURS):
+        return None
+    if leg["outbound_date"] < resolve_buying_cutoff(system_settings)[0]:
+        return None
+
+    under_ceiling = [
+        (user_id, float(ceiling)) for user_id, ceiling in sorted((leg.get("ceilings_by_user") or {}).items())
+        if ceiling is not None and price <= float(ceiling)
+    ]
+    if not under_ceiling:
+        return None
+
+    history = [float(h["price"]) for h in get_weekend_leg_price_history(leg["id"], days=90)]
+    threshold = float(
+        system_settings.get("suspicious_below_avg_pct") or DEFAULT_SETTINGS["suspicious_below_avg_pct"]
+    )
+    if is_suspicious_price(price, history, threshold):
+        print(f"[não confirmado] {label} R$ {price:.2f}: preço suspeito, sem alerta")
+        return None
+
+    users = []
+    for user_id, ceiling in under_ceiling:
+        lowest = get_lowest_unconfirmed_alert_price(leg["id"], user_id)
+        if lowest is not None and price >= lowest:
+            print(f"[não confirmado] {label} R$ {price:.2f}: já avisado a R$ {lowest:.2f}, sem repetir")
+            continue
+        confirmed = get_last_weekend_leg_alert(leg["id"], "ceiling", user_id)
+        if cooldown_blocks_alert(confirmed, price, settings_by_user.get(user_id) or DEFAULT_SETTINGS):
+            print(f"[não confirmado] {label} R$ {price:.2f}: alerta confirmado recente, sem repetir")
+            continue
+        users.append({"user_id": user_id, "ceiling": ceiling})
+    if not users:
+        return None
+
+    return {
+        "leg_id": leg["id"], "direction": leg["direction"], "date": candidate["travel_date"],
+        "price": price, "seen_at": seen_at,
+        "origin": candidate["radar_origin"], "destination": candidate["radar_destination"],
+        "users": users,
     }
 
 

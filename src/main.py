@@ -14,6 +14,7 @@ from rules import (
 from supabase_client import (
     DEFAULT_SETTINGS,
     DEFAULT_SYSTEM_CONFIG,
+    config_int,
     get_all_settings,
     get_last_alert,
     get_price_history,
@@ -38,12 +39,19 @@ from telegram_notifier import (
     build_route_block,
     build_stage_change_message,
     build_summary_message,
+    build_unconfirmed_alert_messages,
     build_weekend_alert_message,
     build_weekly_weekend_summary,
     send_message,
     user_label,
 )
-from live_check import LIVE_CHECK_DELAY_SECONDS, build_package_comparison, check_and_evaluate_leg, run_daily_batch
+from live_check import (
+    LIVE_CHECK_DELAY_SECONDS,
+    LiveQueryBudget,
+    build_package_comparison,
+    check_and_evaluate_leg,
+    run_daily_batch,
+)
 from radar_check import (
     build_precision_comparison_row,
     load_radar_candidates,
@@ -62,7 +70,14 @@ from scrape_schedule import (
     should_run_live_batch,
 )
 from travelpayouts_client import get_prices_for_dates
-from weekends import LEG_LOAD_DIAGNOSTICS, get_active_legs, process_all_weekend_legs, resolve_buying_cutoff
+from weekends import (
+    LEG_LOAD_DIAGNOSTICS,
+    evaluate_unconfirmed_alert,
+    get_active_legs,
+    pending_legs,
+    process_all_weekend_legs,
+    resolve_buying_cutoff,
+)
 
 MONTHS_AHEAD = 6  # varre de "em cima da hora" até ~6 meses à frente; o histórico aprende sozinho qual faixa é mais barata
 REQUEST_DELAY_SECONDS = 0.3  # precaução contra possível limite de requisições da Travelpayouts
@@ -306,6 +321,113 @@ def build_notes(reports: list[dict]) -> list[str]:
     return notes
 
 
+CONFIRMATION_MAX_CONSECUTIVE_EMPTY = 3
+
+
+def confirm_radar_candidates(candidates: list[dict], system_config: dict, settings_by_user: dict[str, dict],
+                             budget: LiveQueryBudget) -> tuple[list[dict], list[dict], bool]:
+    """Confirma as candidatas do radar, uma por vez, só no aeroporto em que o
+    radar viu o preço (30/12/2026). Devolve (reports com preço, candidatas não
+    confirmadas, recusada).
+
+    Para na 1ª recusa do Google ou em CONFIRMATION_MAX_CONSECUTIVE_EMPTY vazias
+    seguidas; nesses dois casos as que não chegaram a ser tentadas também saem
+    como não confirmadas. Parar pelo limite por rodada ou pelo teto diário é
+    planejado, não é falha: as que sobram ficam para a próxima rodada, sem
+    alerta.
+
+    Uma exceção no meio encerra o laço sem perder o que já foi confirmado."""
+    reports: list[dict] = []
+    unconfirmed: list[dict] = []
+    max_per_run = config_int(system_config, "radar_precision_max_per_run")
+    consecutive_empty = 0
+
+    for i, candidate in enumerate(candidates):
+        if i >= max_per_run or budget.remaining() < 1:
+            print(f"[radar] limite de confirmações atingido — {len(candidates) - i} candidata(s) para a próxima rodada")
+            break
+        if i > 0:
+            time.sleep(LIVE_CHECK_DELAY_SECONDS)
+        try:
+            report, _ok = check_and_evaluate_leg(
+                candidate["leg"], system_config, settings_by_user,
+                airport=candidate["radar_airport"], budget=budget,
+            )
+        except Exception:
+            print(f"[radar] ERRO na confirmação — interrompida:\n{traceback.format_exc()}")
+            break
+        log_precision_divergence(candidate, report)
+        try:
+            insert_radar_precision_comparison(
+                build_precision_comparison_row(candidate, report, datetime.now(timezone.utc).isoformat())
+            )
+        except Exception:
+            print(
+                f"[radar] FALHA ao gravar comparação radar×precisão "
+                f"(perna {candidate['leg']['id']}):\n{traceback.format_exc()}"
+            )
+
+        if report["status"] != "no_data":
+            reports.append(report)
+            consecutive_empty = 0
+            continue
+
+        unconfirmed.append(candidate)
+        rest = candidates[i + 1:]
+        if report.get("refused"):
+            print(f"[radar] confirmações interrompidas por recusa — {len(rest)} candidata(s) não tentada(s)")
+            return reports, unconfirmed + rest, True
+        consecutive_empty += 1
+        if consecutive_empty >= CONFIRMATION_MAX_CONSECUTIVE_EMPTY:
+            print(
+                f"[radar] confirmações interrompidas por {consecutive_empty} vazias seguidas — "
+                f"{len(rest)} candidata(s) não tentada(s)"
+            )
+            return reports, unconfirmed + rest, False
+
+    return reports, unconfirmed, False
+
+
+def send_unconfirmed_alerts(candidates: list[dict], system_config: dict,
+                            settings_by_user: dict[str, dict]) -> bool:
+    """Avisa os preços do radar que não deu para confirmar, todos numa mensagem
+    só, e grava cada um em alert_log com is_unconfirmed. Roda DEPOIS dos
+    alertas confirmados, para enxergar os que acabaram de sair. Devolve True se
+    algo falhou: uma perna com erro não cancela as outras."""
+    failed = False
+    items = []
+    for candidate in candidates:
+        try:
+            item = evaluate_unconfirmed_alert(candidate, system_config, settings_by_user)
+        except Exception:
+            failed = True
+            print(f"[não confirmado] ERRO (perna {candidate['leg']['id']}):\n{traceback.format_exc()}")
+            continue
+        if item is not None:
+            for user in item["users"]:
+                user["who"] = user_label(user["user_id"], settings_by_user)
+            items.append(item)
+
+    for message in build_unconfirmed_alert_messages(items):
+        send_message(message)
+    for item in items:
+        for user in item["users"]:
+            try:
+                insert_weekend_alert_log(
+                    item["leg_id"], item["price"],
+                    f"NÃO CONFIRMADO: radar viu R$ {item['price']:.2f}, teto R$ {user['ceiling']:.2f}",
+                    is_ceiling_alert=True, is_opportunity_alert=False,
+                    user_id=user["user_id"], is_unconfirmed=True,
+                )
+            except Exception:
+                failed = True
+                print(
+                    f"[alert_log] FALHA AO GRAVAR não confirmado (perna {item['leg_id']}, "
+                    f"usuário {user['user_id']}) — mensagem já enviada:\n{traceback.format_exc()}"
+                )
+    return failed
+
+
 def main() -> None:
     # Parte 10 (28/07/2026): daily.yml roda até 3x/dia (janelas fixas em
     # cron), mas só a execução primária faz rotas flexíveis + cache
@@ -402,49 +524,30 @@ def main() -> None:
     else:
         cache_reports = []
 
-    if should_run_live_batch(initial_stage, scrape_state, today):
-        # Calculado ANTES de rodar o lote (usa a contagem pré-execução) —
-        # "esse lote, se rodar, completa a cota do dia?".
-        is_last_batch_of_day = is_last_expected_batch(initial_stage, scrape_state, today)
-        # Live (fli) — fonte primária: quando encontra preço, sobrescreve
-        # current_price/current_source da perna naquele dia.
-        live_reports, blocked = run_daily_batch(system_config, settings_cache)
-        scrape_state = record_batch_run(scrape_state, today)
-        set_weekend_scrape_state(
-            last_batch_run_date=today, batches_run_today=scrape_state["batches_run_today"],
-        )
-    else:
-        print(
-            f"[main] Estágio {initial_stage} já rodou os lotes fli esperados hoje ({today}) "
-            "— pulado nesta execução"
-        )
-        live_reports, blocked = [], False
-        is_last_batch_of_day = False
+    # Teto diário de consultas ao vivo (30/12/2026): a confirmação do radar e o
+    # lote dividem o mesmo saldo. Sem conseguir ler o que já foi gasto hoje,
+    # nenhuma consulta sai — limite zero, nunca limite desconhecido.
+    try:
+        live_budget = LiveQueryBudget.load(system_config)
+    except Exception:
+        had_error = True
+        print(f"[main] ERRO ao ler o teto diário — nenhuma consulta ao vivo nesta rodada:\n{traceback.format_exc()}")
+        live_budget = LiveQueryBudget(0, today)
 
-    # Radar de calendário — nível PRECISÃO (decisão 3): independente do
-    # estágio/cota do lote fli acima, roda em toda execução em que o radar
-    # está ligado. `radar_check.py` (step separado do daily.yml) só varre e
-    # grava `weekend_radar_grid` — nunca decide alerta. A seleção de
-    # candidatas é lógica pura de leitura (radar_check.load_radar_candidates);
-    # quem processa e alerta é o MESMO check_and_evaluate_leg do lote fli,
-    # então fan-out por usuário/cooldown/degraded_alert/insert_weekend_alert_log
-    # continuam com fonte única (main.py, no laço de envio abaixo).
-    # Protegido por try/except: falha do radar não pode derrubar rotas
-    # flexíveis, cache nem o lote fli, que já rodaram acima.
+    # Radar de calendário — CONFIRMAÇÃO, ANTES do lote (30/12/2026): preço que o
+    # radar viu abaixo do teto tem prioridade no saldo do dia. `radar_check.py`
+    # (step separado do daily.yml) só varre e grava `weekend_radar_grid`; quem
+    # alerta é o laço de envio abaixo, fonte única de fan-out e cooldown.
+    # Protegido por try/except: falha do radar não derruba o resto.
     #
-    # Fatia 2 (04/09/2026, fecha HISTORICO.md item 25): ANTES do laço de
-    # precisão, grava radar_price/radar_price_at/radar_airport em TODA perna
-    # dentro do alcance (não só as 7-10 candidatas) — mesma leitura de grade
-    # (load_radar_grid_for_legs), zero consulta nova ao Google. NUNCA grava
-    # em current_price/current_price_at/lowest_seen/
-    # weekend_leg_price_history — essas colunas continuam exclusivas do
-    # caminho confirmado (SearchFlights/Travelpayouts via
-    # evaluate_and_record_leg_price), o que mantém o disparo de alerta
-    # dependente só de preço confirmado (decisão 2 da sessão de
-    # planejamento). Cada escrita é protegida individualmente: falha ao
-    # gravar 1 perna não pode derrubar as outras nem a seleção de precisão
-    # que roda em seguida.
+    # Antes da confirmação, grava radar_price/radar_price_at/radar_airport em
+    # TODA perna dentro do alcance (Fatia 2, HISTORICO.md item 25), com a mesma
+    # leitura da grade. NUNCA grava em current_price/lowest_seen/
+    # weekend_leg_price_history, exclusivas do caminho confirmado. Cada escrita
+    # é protegida: falhar 1 perna não derruba as outras.
     radar_reports: list[dict] = []
+    unconfirmed: list[dict] = []
+    confirmation_refused = False
     if system_config.get("radar_enabled", False):
         try:
             active_legs = get_active_legs()
@@ -452,13 +555,9 @@ def main() -> None:
             radar_prices = resolve_radar_leg_prices(active_legs, radar_grid, radar_today)
             for row in radar_prices:
                 try:
-                    # radar_price_at é o swept_at DA LINHA da grade que deu o
-                    # preço (resolve_radar_leg_prices), não datetime.now() —
-                    # correção de 04/09/2026: a grade pode ter até
-                    # RADAR_GRID_MAX_AGE_HOURS de idade, e usar "agora" fazia
-                    # um radar_price velho ganhar de um confirmado
-                    # genuinamente mais novo no MAIS RECENTE que o frontend
-                    # usa pra escolher o número principal.
+                    # radar_price_at é o swept_at DA LINHA da grade, não "agora"
+                    # (correção de 04/09/2026): a grade pode ter até 24h, e um
+                    # preço velho ganharia de um confirmado mais novo na tela.
                     update_weekend_leg(
                         row["leg_id"], radar_price=row["radar_price"],
                         radar_price_at=row["radar_price_at"], radar_airport=row["radar_airport"],
@@ -470,26 +569,41 @@ def main() -> None:
                     )
             print(f"[radar] preço de tela: {len(radar_prices)} perna(s) atualizada(s) com radar_price")
 
-            radar_candidates = load_radar_candidates(system_config, active_legs, today=radar_today, grid=radar_grid)
-            print(f"[radar] precisão: {len(radar_candidates)} candidata(s) selecionada(s) pela grade")
-            for i, candidate in enumerate(radar_candidates):
-                if i > 0:
-                    time.sleep(LIVE_CHECK_DELAY_SECONDS)
-                candidate_report, _ok = check_and_evaluate_leg(candidate["leg"], system_config, settings_cache)
-                log_precision_divergence(candidate, candidate_report)
-                try:
-                    comparison_row = build_precision_comparison_row(
-                        candidate, candidate_report, datetime.now(timezone.utc).isoformat()
-                    )
-                    insert_radar_precision_comparison(comparison_row)
-                except Exception:
-                    print(
-                        f"[radar] FALHA ao gravar comparação radar×precisão "
-                        f"(perna {candidate['leg']['id']}):\n{traceback.format_exc()}"
-                    )
-                radar_reports.append(candidate_report)
+            candidates = load_radar_candidates(pending_legs(active_legs, buying_cutoff), radar_today, radar_grid)
+            print(f"[radar] confirmação: {len(candidates)} candidata(s) pela grade")
+            radar_reports, unconfirmed, confirmation_refused = confirm_radar_candidates(
+                candidates, system_config, settings_cache, live_budget
+            )
         except Exception:
-            print(f"[radar] ERRO na seleção/checagem de precisão:\n{traceback.format_exc()}")
+            print(f"[radar] ERRO na seleção/confirmação:\n{traceback.format_exc()}")
+
+    live_reports, blocked = [], False
+    is_last_batch_of_day = False
+    if confirmation_refused:
+        # O lote usa a mesma consulta que o Google acabou de recusar. Não conta
+        # como lote feito: uma rodada posterior do dia ainda pode rodá-lo.
+        print("[main] confirmação recusada pelo Google — lote ao vivo não roda nesta rodada")
+    elif should_run_live_batch(initial_stage, scrape_state, today):
+        # Calculado ANTES de rodar o lote (usa a contagem pré-execução) —
+        # "esse lote, se rodar, completa a cota do dia?".
+        last_batch = is_last_expected_batch(initial_stage, scrape_state, today)
+        # Protegido (30/12/2026): a confirmação já rodou, e os alertas dela
+        # não podem se perder por uma falha aqui.
+        try:
+            live_reports, blocked = run_daily_batch(system_config, settings_cache, budget=live_budget)
+            scrape_state = record_batch_run(scrape_state, today)
+            set_weekend_scrape_state(
+                last_batch_run_date=today, batches_run_today=scrape_state["batches_run_today"],
+            )
+            is_last_batch_of_day = last_batch
+        except Exception:
+            had_error = True
+            print(f"[main] ERRO no lote ao vivo:\n{traceback.format_exc()}")
+    else:
+        print(
+            f"[main] Estágio {initial_stage} já rodou os lotes fli esperados hoje ({today}) "
+            "— pulado nesta execução"
+        )
 
     if blocked:
         scrape_state = apply_block_reversion(scrape_state)
@@ -526,7 +640,7 @@ def main() -> None:
     if any(wr["status"] == "error" for wr in weekend_reports):
         had_error = True
 
-    if not routes and not weekend_reports:
+    if not routes and not weekend_reports and not unconfirmed and not had_error:
         print("Nenhuma rota nem perna de fim de semana cadastrada.")
         return
 
@@ -642,7 +756,10 @@ def main() -> None:
                     f"cooldown não alimentado:\n{traceback.format_exc()}"
                 )
 
-    if primary_run and date.today().weekday() == 0:  # segunda-feira
+    if send_unconfirmed_alerts(unconfirmed, system_config, settings_cache):
+        had_error = True
+
+    if primary_run and date.fromisoformat(today).weekday() == 0:  # segunda-feira, em Brasília
         # E7-7 (05/09/2026): contagem POR USUÁRIO — uma linha de progresso por
         # pessoa no resumo, porque cada um compra a própria passagem (motivo
         # completo em get_weekend_leg_counts). O leque NÃO abre em consulta:

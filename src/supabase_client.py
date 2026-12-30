@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import date, datetime, timedelta, timezone
 
@@ -36,9 +37,20 @@ DEFAULT_SYSTEM_CONFIG = {
     # outro. Nasce false — fallback conservador se a coluna ainda não
     # existir (código subiu antes do SQL, mesma regra de sempre).
     "radar_enabled": False,
-    "radar_sweeps_per_day": 2,
     "radar_precision_max_per_run": 10,
+    # Tetos por dia de Brasília (sql/radar_pendentes.sql, 30/12/2026):
+    # 48 + 24 = 72 consultas ao Google por dia, somando tudo.
+    "radar_daily_block_budget": 48,
+    "radar_blocks_per_round": 8,
+    "live_daily_query_budget": 24,  # confirmação do radar + lote ao vivo
 }
+
+
+def config_int(system_config: dict, key: str) -> int:
+    """Inteiro de `system_config`. Zero vale como zero (desligar por teto);
+    só ausência ou nulo cai no padrão."""
+    value = system_config.get(key)
+    return int(DEFAULT_SYSTEM_CONFIG[key] if value is None else value)
 
 
 def _headers() -> dict:
@@ -88,7 +100,8 @@ def get_system_config() -> dict | None:
         _url(
             "system_config?select=suspicious_below_avg_pct,fast_flights_enabled,"
             "fast_flights_daily_batch_size,weekend_buying_cutoff_date,"
-            "radar_enabled,radar_sweeps_per_day,radar_precision_max_per_run&limit=1"
+            "radar_enabled,radar_precision_max_per_run,radar_daily_block_budget,"
+            "radar_blocks_per_round,live_daily_query_budget&limit=1"
         ),
         headers=_headers(), timeout=30,
     )
@@ -332,8 +345,12 @@ def get_weekend_leg_price_history(leg_id: str, days: int | None = None) -> list[
 
 def insert_weekend_alert_log(leg_id: str, price: float, reason: str | None, *,
                              is_ceiling_alert: bool, is_opportunity_alert: bool,
-                             user_id: str | None) -> None:
+                             user_id: str | None, is_unconfirmed: bool = False) -> None:
     """Mesma tabela alert_log das rotas flexíveis (Etapa 3), só que via leg_id.
+
+    `is_unconfirmed` (30/12/2026): alerta com o preço do radar, sem
+    confirmação. Fica fora do cooldown do alerta confirmado
+    (`get_last_weekend_leg_alert`), para nunca segurar o confirmado depois.
 
     `is_ceiling_alert`/`is_opportunity_alert` (Fatia D2, 13/08/2026):
     keyword-only e sem default — ver `insert_alert_log` acima, mesmo motivo.
@@ -359,7 +376,7 @@ def insert_weekend_alert_log(leg_id: str, price: float, reason: str | None, *,
     payload = {
         "leg_id": leg_id, "price": price, "reason": reason,
         "is_ceiling_alert": is_ceiling_alert, "is_opportunity_alert": is_opportunity_alert,
-        "user_id": user_id,
+        "user_id": user_id, "is_unconfirmed": is_unconfirmed,
     }
     resp = requests.post(_url("alert_log"), headers=_headers(), json=payload, timeout=30)
     resp.raise_for_status()
@@ -470,6 +487,7 @@ def get_last_weekend_leg_alert(leg_id: str, alert_type: str, user_id: str) -> di
         "leg_id": f"eq.{leg_id}",
         "user_id": f"eq.{user_id}",
         type_column: "is.true",
+        "is_unconfirmed": "is.false",  # não confirmado nunca segura o confirmado
         "select": "sent_at,price",
         "order": "sent_at.desc",
         "limit": 1,
@@ -478,6 +496,26 @@ def get_last_weekend_leg_alert(leg_id: str, alert_type: str, user_id: str) -> di
     resp.raise_for_status()
     rows = resp.json()
     return rows[0] if rows else None
+
+
+UNCONFIRMED_REPEAT_WINDOW_DAYS = 7
+
+
+def get_lowest_unconfirmed_alert_price(leg_id: str, user_id: str) -> float | None:
+    """Menor preço avisado como NÃO CONFIRMADO desta perna para este usuário
+    nos últimos UNCONFIRMED_REPEAT_WINDOW_DAYS dias. Só um preço menor que este
+    gera novo aviso (30/12/2026). Sem o prazo, um preço baixo antigo silenciaria
+    a perna para sempre."""
+    since = datetime.now(timezone.utc) - timedelta(days=UNCONFIRMED_REPEAT_WINDOW_DAYS)
+    params = {
+        "leg_id": f"eq.{leg_id}", "user_id": f"eq.{user_id}", "is_unconfirmed": "is.true",
+        "sent_at": f"gte.{since.isoformat()}",
+        "select": "price", "order": "price.asc", "limit": 1,
+    }
+    resp = requests.get(_url("alert_log"), headers=_headers(), params=params, timeout=30)
+    resp.raise_for_status()
+    rows = resp.json()
+    return float(rows[0]["price"]) if rows else None
 
 
 def get_last_update_id() -> int:
@@ -627,62 +665,45 @@ def set_weekend_scrape_state(**fields) -> None:
         resp.raise_for_status()
 
 
-RADAR_SWEEP_STATE_KEYS = ("radar_last_sweep_date", "radar_sweeps_today")
+RADAR_ROUND_STATE_KEY = "radar_round_state"
+LIVE_QUERY_BUDGET_KEY = "live_query_budget"
 
 
-def get_radar_sweep_state() -> dict:
-    """Cota diária de varreduras do radar (radar_check.py) — mesmo padrão
-    por-estado de get_weekend_scrape_state: 'já rodou hoje quantas vezes',
-    não hora BRT fixa (sobrevive a atraso de disparo do cron do GitHub
-    Actions, mesma correção de 30/07/2026 aplicada ao lote fli)."""
-    resp = requests.get(
-        _url(f"bot_state?key=in.({','.join(RADAR_SWEEP_STATE_KEYS)})&select=key,value"),
-        headers=_headers(), timeout=30,
-    )
+def get_json_state(key: str) -> dict:
+    """Estado guardado como JSON numa linha só de `bot_state`, para data e
+    contador mudarem sempre juntos. {} se a chave ainda não existe."""
+    resp = requests.get(_url("bot_state"), headers=_headers(),
+                        params={"key": f"eq.{key}", "select": "value"}, timeout=30)
     resp.raise_for_status()
-    rows = {r["key"]: r["value"] for r in resp.json()}
-    return {
-        "last_sweep_date": rows.get("radar_last_sweep_date"),
-        "sweeps_today": int(rows.get("radar_sweeps_today") or 0),
-    }
+    rows = resp.json()
+    return json.loads(rows[0]["value"]) if rows else {}
 
 
-def set_radar_sweep_state(**fields) -> None:
-    """Grava só as chaves passadas (last_sweep_date/sweeps_today) — mesmo
-    padrão merge-duplicates das outras funções de bot_state."""
-    key_by_field = {"last_sweep_date": "radar_last_sweep_date", "sweeps_today": "radar_sweeps_today"}
+def set_json_state(key: str, value: dict) -> None:
     headers = {**_headers(), "Prefer": "resolution=merge-duplicates"}
-    for field, value in fields.items():
-        if field not in key_by_field or value is None:
-            continue
-        resp = requests.post(
-            _url("bot_state"), headers=headers,
-            json={"key": key_by_field[field], "value": str(value)}, timeout=30,
-        )
-        resp.raise_for_status()
-
-
-def get_weekend_radar_grid_known_count(origin: str, destination: str, from_date: str, to_date: str) -> int:
-    """Quantas datas dessa direção/bloco já estavam gravadas em
-    weekend_radar_grid ANTES da varredura de hoje — a linha de base do
-    detector de anomalia (radar_check.py:detect_block_anomaly). CHAMAR
-    ANTES do upsert do bloco: chamada depois compararia a varredura de hoje
-    contra ela mesma e o detector nunca dispararia.
-
-    `limit=1` + `Prefer: count=exact`: pede a contagem total via o header
-    `Content-Range` da resposta, sem baixar as linhas em si — mesmo efeito
-    de um `count(*)`, sem repetir o padrão de paginação usado em outro
-    lugar do arquivo."""
-    params = {
-        "origin": f"eq.{origin}", "destination": f"eq.{destination}",
-        "flight_date": [f"gte.{from_date}", f"lte.{to_date}"],
-        "select": "origin", "limit": "1",
-    }
-    headers = {**_headers(), "Prefer": "count=exact"}
-    resp = requests.get(_url("weekend_radar_grid"), headers=headers, params=params, timeout=30)
+    resp = requests.post(_url("bot_state"), headers=headers,
+                         json={"key": key, "value": json.dumps(value)}, timeout=30)
     resp.raise_for_status()
-    content_range = resp.headers.get("Content-Range", "*/0")
-    return int(content_range.split("/")[-1])
+
+
+def insert_weekend_radar_readings(rows: list[dict]) -> None:
+    """Histórico do radar para datas de pernas pendentes
+    (sql/radar_pendentes.sql). Só inclusão, nunca sobrescreve."""
+    if not rows:
+        return
+    resp = requests.post(_url("weekend_radar_reading"), headers=_headers(), json=rows, timeout=30)
+    resp.raise_for_status()
+
+
+def get_recent_radar_confirmations(since_iso: str) -> list[dict]:
+    """Confirmações de preço do radar tentadas desde `since_iso`."""
+    params = {
+        "checked_at": f"gte.{since_iso}",
+        "select": "leg_id,travel_date,radar_price,radar_airport,precision_status",
+    }
+    resp = requests.get(_url("weekend_radar_precision_log"), headers=_headers(), params=params, timeout=30)
+    resp.raise_for_status()
+    return resp.json()
 
 
 def upsert_weekend_radar_grid(rows: list[dict]) -> None:

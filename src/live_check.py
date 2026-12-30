@@ -18,7 +18,8 @@ Regras não-negociáveis (Parte 1 do PLAN-VALIDACAO-CRUZADA.md + decisões de
 23/07/2026):
 - Janela deslizante de 6 meses: só pernas com outbound_date dentro da janela
   entram no lote — as demais ficam dormentes (nenhuma consulta).
-- 1 consulta por perna (GIG); só tenta SDU se GIG vier vazio (limitação
+- 1 consulta por perna (GIG); só tenta SDU se GIG vier vazio, nunca se o
+  Google recusou a consulta (30/12/2026) (limitação
   conhecida e aceita: um SDU mais barato pode passar despercebido quando GIG
   já tem preço — troca deliberada de volume por cobertura, revisitar depois).
 - Sequencial, espaçado (~2,5s), sem paralelismo, sem evasão de IP.
@@ -39,18 +40,31 @@ from datetime import date, datetime, timedelta, timezone
 from fli.models import Airport, FlightSearchFilters, FlightSegment, PassengerInfo, SeatType, TripType
 from fli.search.flights import SearchFlights
 
+from google_query import QueryRefused, single_access
 from supabase_client import (
     DEFAULT_SETTINGS,
+    LIVE_QUERY_BUDGET_KEY,
+    config_int,
+    get_json_state,
     get_last_successful_live_check,
     get_weekend_block_streak,
     insert_weekend_leg_run_log,
+    set_json_state,
     set_weekend_batch_blocked_at,
     set_weekend_block_streak,
     update_weekend_leg,
 )
 from scrape_schedule import current_brt_date
 from telegram_notifier import build_block_alert_message, build_block_recovered_message, send_message
-from weekends import BSB, GIG, SDU, evaluate_and_record_leg_price, get_active_legs
+from weekends import (
+    BSB,
+    GIG,
+    SDU,
+    evaluate_and_record_leg_price,
+    get_active_legs,
+    pending_legs,
+    resolve_buying_cutoff,
+)
 
 LIVE_CHECK_WINDOW_DAYS = 183  # ~6 meses — pernas mais distantes ficam dormentes
 LIVE_CHECK_DELAY_SECONDS = 2.5
@@ -69,13 +83,53 @@ RADAR_COVERAGE_WINDOW_DAYS = 305
 # velha que isto — nunca força preço novo nem avaliação de teto (decisão 1,
 # ver suppress_alert em weekends.evaluate_and_record_leg_price).
 RADAR_METADATA_REFRESH_DAYS = 7
+# Com radar ligado: perna sem preço do radar nem ao vivo há mais que isto volta
+# a ser avaliada contra o teto pelo lote (30/12/2026).
+FRESH_PRICE_HOURS = 24
+LIVE_BATCH_MAX_QUERIES_PER_DAY = 12  # parte do lote dentro de live_daily_query_budget
+
+
+class LiveQueryBudget:
+    """Teto diário (data de Brasília) das consultas de preço por voo: a
+    confirmação do radar e o lote dividem o mesmo total, e o lote usa no máximo
+    LIVE_BATCH_MAX_QUERIES_PER_DAY.
+
+    `take` grava ANTES da consulta: se a execução cair no meio, o que já saiu
+    continua contado, e se o estado não puder ser gravado a consulta não sai."""
+
+    def __init__(self, limit: int, today: str, state: dict | None = None):
+        same_day = bool(state) and state.get("date") == today
+        self.limit = limit
+        self.today = today
+        self.total = int(state["total"]) if same_day else 0
+        self.batch = int(state["batch"]) if same_day else 0
+
+    @classmethod
+    def load(cls, system_config: dict) -> "LiveQueryBudget":
+        return cls(config_int(system_config, "live_daily_query_budget"), current_brt_date(),
+                   get_json_state(LIVE_QUERY_BUDGET_KEY))
+
+    def remaining(self, for_batch: bool = False) -> int:
+        left = self.limit - self.total
+        if for_batch:
+            left = min(left, LIVE_BATCH_MAX_QUERIES_PER_DAY - self.batch)
+        return max(left, 0)
+
+    def take(self, for_batch: bool = False) -> None:
+        self.total += 1
+        self.batch += int(for_batch)
+        set_json_state(LIVE_QUERY_BUDGET_KEY, {"date": self.today, "total": self.total, "batch": self.batch})
 
 
 def check_live_price(origin: str, destination: str, travel_date: str) -> dict | None:
     """1 consulta one-way via fli (endpoint interno GetShoppingResults do
     Google, sem parsing de HTML). Best-effort: qualquer falha (sem resultado,
     exceção, timeout) vira None — nunca propaga, nunca derruba o lote
-    (Parte 1 do PLAN-VALIDACAO-CRUZADA.md)."""
+    (Parte 1 do PLAN-VALIDACAO-CRUZADA.md).
+
+    Única exceção que sai daqui: `QueryRefused` (30/12/2026), quando o Google
+    recusou a consulta. None quer dizer "sem voo" ou falha de rede."""
+    client = None
     try:
         segment = FlightSegment(
             departure_airport=[[getattr(Airport, origin), 0]],
@@ -88,12 +142,18 @@ def check_live_price(origin: str, destination: str, travel_date: str) -> dict | 
             flight_segments=[segment],
             seat_type=SeatType.ECONOMY,
         )
-        results = SearchFlights().search(filters, currency="BRL", language="pt-BR", country="BR")
+        search = SearchFlights()
+        client = single_access(search)
+        results = search.search(filters, currency="BRL", language="pt-BR", country="BR")
     except Exception:
+        if client is not None and client.refusal is not None:
+            raise QueryRefused(client.refusal) from None
         print(f"[live-check] EXCEÇÃO em {origin}→{destination} {travel_date}:\n{traceback.format_exc()}")
         return None
 
     if not results:
+        if client.refusal is not None:
+            raise QueryRefused(client.refusal)
         return None
 
     priced = [r for r in results if r.price is not None]
@@ -120,8 +180,19 @@ def leg_travel_date(leg: dict) -> str:
     return leg["return_sunday"] if variant == "sunday" else leg["return_monday"]
 
 
+def has_fresh_price(leg: dict) -> bool:
+    """A perna tem preço do radar ou da consulta ao vivo de menos de
+    FRESH_PRICE_HOURS? Preço da Travelpayouts não conta: não vem do Google."""
+    seen = [leg.get("radar_price_at")]
+    if leg.get("current_source") == "live":
+        seen.append(leg.get("current_price_at"))
+    limit = datetime.now(timezone.utc) - timedelta(hours=FRESH_PRICE_HOURS)
+    return any(datetime.fromisoformat(at.replace("Z", "+00:00")) > limit for at in seen if at)
+
+
 def batch_regime(leg: dict, today: date, radar_on: bool) -> str | None:
-    """'price' (o lote descobre o preço, como sempre) | 'metadata' (o radar já
+    """'price' (o lote descobre o preço e avalia o teto; com radar ligado, só
+    para perna sem preço recente, 30/12/2026) | 'metadata' (o radar já
     descobre o preço desta perna; o lote só atualiza companhia/horário) |
     None (não entra no lote hoje — ou porque o radar já cobriu a perna há
     pouco, ou porque a data está além do alcance da fonte). Pura — decisão 1
@@ -148,6 +219,9 @@ def batch_regime(leg: dict, today: date, radar_on: bool) -> str | None:
         # até a data entrar no alcance (Opção A, 01/09/2026).
         return None
 
+    if not has_fresh_price(leg):
+        return "price"
+
     last_check = leg.get("last_live_check_at")
     if not last_check:
         return "metadata"
@@ -160,7 +234,10 @@ def batch_regime(leg: dict, today: date, radar_on: bool) -> str | None:
 
 
 def select_batch(system_settings: dict) -> list[dict]:
-    """Pernas elegíveis pro lote de hoje, 'monitoring'. Sem radar
+    """Só pernas pendentes de compra, a partir do corte da janela
+    (`pending_legs`, 30/12/2026).
+
+    Pernas elegíveis pro lote de hoje, 'monitoring'. Sem radar
     (`radar_enabled=false`): dentro da janela de 6 meses, como sempre — o
     resto fica dormente. Com radar ligado: SEM esse teto de 6 meses — o
     universo inteiro de pernas ativas passa por `batch_regime`, que decide
@@ -209,7 +286,8 @@ def select_batch(system_settings: dict) -> list[dict]:
     regime_counts = {"price": 0, "metadata": 0, "none": 0}
     beyond_horizon = 0
     past = 0
-    for leg in get_active_legs():
+    buying_cutoff, _ = resolve_buying_cutoff(system_settings)
+    for leg in pending_legs(get_active_legs(), buying_cutoff):
         if leg_travel_date(leg) < today_iso:
             # Data de viagem já passou (a perna só segue na lista ativa pela
             # margem D+1). Nunca vira consulta ao vivo — vale com e sem radar,
@@ -235,10 +313,11 @@ def select_batch(system_settings: dict) -> list[dict]:
     if past:
         print(f"[live-check] {past} perna(s) com data de viagem já passada (antes de {today_iso}, BRT) — fora do lote")
     if radar_on:
-        in_horizon = regime_counts["metadata"] + regime_counts["none"] - beyond_horizon
+        in_horizon = sum(regime_counts.values()) - beyond_horizon
         print(
             f"[radar] regime: {in_horizon} perna(s) dentro do alcance da fonte "
             f"(hoje..hoje+{RADAR_COVERAGE_WINDOW_DAYS}d), das quais "
+            f"{regime_counts['price']} sem preço recente (avaliam o teto) e "
             f"{regime_counts['metadata']} elegível(is) a refresh de metadado hoje; "
             f"{beyond_horizon} além do alcance — sem consulta ao vivo até entrarem na janela"
         )
@@ -271,9 +350,14 @@ def select_batch(system_settings: dict) -> list[dict]:
 
 
 def check_and_evaluate_leg(leg: dict, system_settings: dict, settings_by_user: dict[str, dict],
-                           suppress_alert: bool = False) -> tuple[dict, bool]:
+                           suppress_alert: bool = False, airport: str | None = None,
+                           budget: LiveQueryBudget | None = None, for_batch: bool = False) -> tuple[dict, bool]:
     """Checa 1 perna via consulta ao vivo (GIG, com fallback SDU se GIG vier
-    vazio). Retorna (report, teve_sucesso). last_live_check_at avança em
+    vazio). Com `airport`, consulta só aquele aeroporto: é a confirmação do
+    radar, que precisa comparar o mesmo voo (30/12/2026). Recusa do Google não
+    tenta o outro aeroporto; o report sai 'no_data' com `refused` preenchido.
+    `budget`: cada consulta é contada antes de sair; o SDU só é tentado se
+    ainda houver saldo. Retorna (report, teve_sucesso). last_live_check_at avança em
     toda tentativa — sucesso ou falha — pra rotação sempre andar.
 
     `suppress_alert` (regime 'metadata', radar de calendário): grava
@@ -288,20 +372,32 @@ def check_and_evaluate_leg(leg: dict, system_settings: dict, settings_by_user: d
     def query_params(airport: str) -> tuple[str, str]:
         return (airport, BSB) if direction == "outbound" else (BSB, airport)
 
-    origin, destination = query_params(GIG)
-    result = check_live_price(origin, destination, travel_date)
-    used_airport = GIG
-
-    if result is None:
-        time.sleep(LIVE_CHECK_DELAY_SECONDS)
-        origin, destination = query_params(SDU)
-        result = check_live_price(origin, destination, travel_date)
-        used_airport = SDU
+    result, used_airport, refused = None, None, None
+    for i, candidate_airport in enumerate((airport,) if airport else (GIG, SDU)):
+        if i > 0:
+            if budget is not None and budget.remaining(for_batch) < 1:
+                break
+            time.sleep(LIVE_CHECK_DELAY_SECONDS)
+        if budget is not None:
+            budget.take(for_batch)
+        used_airport = candidate_airport
+        origin, destination = query_params(candidate_airport)
+        try:
+            result = check_live_price(origin, destination, travel_date)
+        except QueryRefused as refusal:
+            refused = str(refusal)
+            print(f"[live-check] RECUSADA {origin}→{destination} {travel_date}: {refused} — não é falta de voo")
+            break
+        if result is not None:
+            break
 
     now_iso = datetime.now(timezone.utc).isoformat()
 
     if result is None:
         update_weekend_leg(leg["id"], last_live_check_at=now_iso)
+        if refused:
+            insert_weekend_leg_run_log(leg["id"], "no_data", source="live", detail=refused)
+            return {"leg": leg, "status": "no_data", "refused": refused}, False
         insert_weekend_leg_run_log(leg["id"], "no_data", source="live")
         return {"leg": leg, "status": "no_data"}, False
 
@@ -330,7 +426,8 @@ def build_package_comparison(leg_report: dict, system_settings: dict) -> dict | 
     return None
 
 
-def run_daily_batch(system_settings: dict, settings_by_user: dict[str, dict]) -> tuple[list[dict], bool]:
+def run_daily_batch(system_settings: dict, settings_by_user: dict[str, dict],
+                    budget: LiveQueryBudget | None = None) -> tuple[list[dict], bool]:
     """Lote diário de consulta ao vivo. Kill-switch primeiro; depois seleção
     (janela + rotação); depois laço sequencial e espaçado com detector de
     bloqueio — para o lote e avisa no Telegram se disparar. Devolve
@@ -360,11 +457,16 @@ def run_daily_batch(system_settings: dict, settings_by_user: dict[str, dict]) ->
     blocked = False
 
     for i, leg in enumerate(batch):
+        if budget is not None and budget.remaining(for_batch=True) < 1:
+            print(f"[live-check] teto diário de consultas do lote atingido após {checked} perna(s)")
+            break
         if i > 0:
             time.sleep(LIVE_CHECK_DELAY_SECONDS)
 
         suppress_alert = leg.get("_batch_regime") == "metadata"
-        report, ok = check_and_evaluate_leg(leg, system_settings, settings_by_user, suppress_alert)
+        report, ok = check_and_evaluate_leg(
+            leg, system_settings, settings_by_user, suppress_alert, budget=budget, for_batch=True,
+        )
         reports.append(report)
         checked += 1
 
@@ -396,7 +498,7 @@ def run_daily_batch(system_settings: dict, settings_by_user: dict[str, dict]) ->
         streak_days, streak_started_at = get_weekend_block_streak()
         streak_days += 1
         if streak_days == 1:
-            streak_started_at = date.today().isoformat()
+            streak_started_at = current_brt_date()
         set_weekend_block_streak(streak_days, streak_started_at)
 
         send_message(build_block_alert_message({

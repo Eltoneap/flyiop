@@ -2,12 +2,11 @@ name: Monitor diário de passagens
 
 on:
   schedule:
-    # 2x/dia (decisão de 03/08/2026): restaurado após rodada limpa de 1x/dia.
-    # Janela de 14h BRT avaliada e descartada — 3x geraria recheque duplicado
-    # de parte da fila; 2x já cobre quase toda ela (~43 pernas elegíveis,
-    # 40 slots em 2x). Ver STATE.md.
-    - cron: "0 11 * * *"   # 08:00 BRT
-    - cron: "0 23 * * *"   # 20:00 BRT
+    # 6x/dia (30/12/2026): rodadas pequenas do radar, que continuam de onde a
+    # anterior parou. O total de consultas não depende disto: é limitado por
+    # dia em system_config (48 do radar + 24 ao vivo). Atraso ou disparo
+    # pulado só desloca a rodada. O minuto 23 foge do pico da hora cheia.
+    - cron: "23 2,6,10,14,18,22 * * *"   # 23:23, 03:23, 07:23, 11:23, 15:23, 19:23 BRT
   workflow_dispatch:
 
 # Bloco permissions: o que não estiver listado aqui é REMOVIDO do token.
@@ -19,6 +18,12 @@ permissions:
   packages: read
   actions: write
 
+# Nunca duas execuções ao mesmo tempo: as consultas são sequenciais e o teto
+# diário é lido no começo de cada uma. A que chega espera a anterior terminar.
+concurrency:
+  group: monitor-diario
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -29,7 +34,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install -r requirements.txt
+      - name: Instalar dependências
+        id: deps
+        run: pip install -r requirements.txt
 
       # Radar de calendário (grade via SearchDates, sql/radar_calendario.sql)
       # — nível RADAR, só descobre e grava preço em weekend_radar_grid, nunca
@@ -47,7 +54,10 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
 
+      # Roda mesmo se o radar acima falhar (30/12/2026): as rotas flexíveis, a
+      # Travelpayouts e o lote não dependem dele. O run continua vermelho.
       - run: python src/main.py
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         env:
           TRAVELPAYOUTS_TOKEN: ${{ secrets.TRAVELPAYOUTS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

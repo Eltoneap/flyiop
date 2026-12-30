@@ -45,7 +45,8 @@ e revisar V1-V3.
 
 Ver estado atual:
 ```sql
-select radar_enabled, radar_sweeps_per_day, radar_precision_max_per_run from system_config;
+select radar_enabled, radar_daily_block_budget, radar_blocks_per_round,
+       radar_precision_max_per_run, live_daily_query_budget from system_config;
 ```
 
 Ligar (depois do SQL rodado e do código em produção):
@@ -59,14 +60,25 @@ toda perna — nenhuma mudança de comportamento além dessa):
 update system_config set radar_enabled = false, updated_at = now();
 ```
 
-`radar_sweeps_per_day` (varreduras completas da grade por dia, default 2) e
-`radar_precision_max_per_run` (candidatas de precisão/SearchFlights por
-execução, default 10) seguem o mesmo padrão de `update`. Subir os dois é
-decisão de chat de planejamento — cada varredura completa já custa ~20
-requisições (4 direções × ~5 blocos de <=61 dias).
+Tetos por dia de Brasília (vale depois de `sql/radar_pendentes.sql`; mesmo
+padrão de `update`; subir é decisão de chat de planejamento):
+
+- `radar_daily_block_budget` (48): consultas do radar por dia.
+- `radar_blocks_per_round` (8): blocos por rodada.
+- `live_daily_query_budget` (24): confirmação do radar + lote ao vivo, que usa
+  no máximo 12. Zero suspende os dois.
+- `radar_precision_max_per_run` (10): confirmações por rodada.
+
+`radar_sweeps_per_day` não é mais usado. Para consultar menos a fonte sem
+desligar o radar, baixe os tetos. Recusa do Google aparece no log do Actions como
+`RECUSADA`, separada de "sem voo". Ver o gasto do dia:
+```sql
+select key, value from bot_state where key in ('radar_round_state', 'live_query_budget');
+```
 
 Alerta de anomalia de volume no Telegram ("Radar de calendário — anomalia de
-volume") normalmente não requer ação — a próxima varredura tenta do zero.
+volume") normalmente não requer ação — chega no máximo 1x por dia, e a próxima
+rodada continua dos blocos que faltaram.
 Persistindo, considere desligar o radar por aqui até investigar.
 
 ## Outros ajustes de sistema

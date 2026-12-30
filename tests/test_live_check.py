@@ -63,9 +63,16 @@ SYSTEM_SETTINGS = {
     "fast_flights_enabled": True,
     "fast_flights_daily_batch_size": 20,
     "suspicious_below_avg_pct": 50,
+    # Corte no passado: estes testes não são sobre a janela de compra.
+    "weekend_buying_cutoff_date": "2020-01-01",
 }
 
 SETTINGS_BY_USER = {USER_A: {"notification_mode": "alert_only", "weekend_opportunity_pct": 15}}
+
+
+def seen_by_radar(hours_ago: float = 1) -> dict:
+    """Preço do radar recente: a perna não precisa do lote para saber o preço."""
+    return {"radar_price_at": (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat()}
 
 
 class CheckLivePriceTest(unittest.TestCase):
@@ -268,9 +275,9 @@ class SelectBatchTest(unittest.TestCase):
         self.assertEqual(batch, [])
 
     def test_radar_on_batch_keeps_only_legs_within_source_horizon(self):
-        """Mistura: só a de dentro do alcance entra, e nunca com regime
-        'price' (com radar ligado o lote é só refresh de metadado)."""
-        inside = {**OUTBOUND_LEG, "id": "dentro", "outbound_date": days_from_today(200)}
+        """Mistura: só a de dentro do alcance entra, e com preço
+        recente do radar o lote é só refresh de metadado."""
+        inside = {**OUTBOUND_LEG, **seen_by_radar(), "id": "dentro", "outbound_date": days_from_today(200)}
         outside = {**OUTBOUND_LEG, "id": "fora", "outbound_date": days_from_today(400)}
         settings = {**SYSTEM_SETTINGS, "radar_enabled": True}
         with patch("live_check.get_active_legs", return_value=[inside, outside]):
@@ -279,7 +286,7 @@ class SelectBatchTest(unittest.TestCase):
         self.assertEqual(batch[0]["_batch_regime"], "metadata")
 
     def test_radar_on_leg_checked_recently_is_excluded_from_batch(self):
-        recent = {**OUTBOUND_LEG, "id": "recent", "outbound_date": days_from_today(30),
+        recent = {**OUTBOUND_LEG, **seen_by_radar(), "id": "recent", "outbound_date": days_from_today(30),
                   "last_live_check_at": (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()}
         settings = {**SYSTEM_SETTINGS, "radar_enabled": True}
         with patch("live_check.get_active_legs", return_value=[recent]):
@@ -287,7 +294,7 @@ class SelectBatchTest(unittest.TestCase):
         self.assertEqual(batch, [])
 
     def test_radar_on_leg_checked_long_ago_enters_as_metadata(self):
-        stale = {**OUTBOUND_LEG, "id": "stale", "outbound_date": days_from_today(30),
+        stale = {**OUTBOUND_LEG, **seen_by_radar(), "id": "stale", "outbound_date": days_from_today(30),
                  "last_live_check_at": (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()}
         settings = {**SYSTEM_SETTINGS, "radar_enabled": True}
         with patch("live_check.get_active_legs", return_value=[stale]):
@@ -317,28 +324,28 @@ class BatchRegimeTest(unittest.TestCase):
 
     def test_exactly_at_source_horizon_is_still_inside(self):
         """O corte é estrito (`>`): hoje+305 está DENTRO do alcance."""
-        leg = {**OUTBOUND_LEG,
+        leg = {**OUTBOUND_LEG, **seen_by_radar(),
                "outbound_date": days_from_today(live_check.RADAR_COVERAGE_WINDOW_DAYS),
                "last_live_check_at": None}
         self.assertEqual(live_check.batch_regime(leg, self.TODAY, radar_on=True), "metadata")
 
     def test_one_day_beyond_source_horizon_is_none(self):
-        leg = {**OUTBOUND_LEG,
+        leg = {**OUTBOUND_LEG, **seen_by_radar(),
                "outbound_date": days_from_today(live_check.RADAR_COVERAGE_WINDOW_DAYS + 1),
                "last_live_check_at": None}
         self.assertIsNone(live_check.batch_regime(leg, self.TODAY, radar_on=True))
 
     def test_within_window_never_checked_is_metadata(self):
-        leg = {**OUTBOUND_LEG, "outbound_date": days_from_today(30), "last_live_check_at": None}
+        leg = {**OUTBOUND_LEG, **seen_by_radar(), "outbound_date": days_from_today(30), "last_live_check_at": None}
         self.assertEqual(live_check.batch_regime(leg, self.TODAY, radar_on=True), "metadata")
 
     def test_within_window_checked_recently_is_none(self):
-        leg = {**OUTBOUND_LEG, "outbound_date": days_from_today(30),
+        leg = {**OUTBOUND_LEG, **seen_by_radar(), "outbound_date": days_from_today(30),
                "last_live_check_at": (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()}
         self.assertIsNone(live_check.batch_regime(leg, self.TODAY, radar_on=True))
 
     def test_within_window_checked_exactly_at_threshold_is_metadata(self):
-        leg = {**OUTBOUND_LEG, "outbound_date": days_from_today(30),
+        leg = {**OUTBOUND_LEG, **seen_by_radar(), "outbound_date": days_from_today(30),
                "last_live_check_at": (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()}
         self.assertEqual(live_check.batch_regime(leg, self.TODAY, radar_on=True), "metadata")
 

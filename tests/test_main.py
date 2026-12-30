@@ -28,6 +28,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import main  # noqa: E402
 
+
+def setUpModule():
+    """O teto diário lê `bot_state` no Supabase; aqui começa o dia sem gasto."""
+    for target, kwargs in (("live_check.get_json_state", {"return_value": {}}), ("live_check.set_json_state", {})):
+        patcher = patch(target, **kwargs)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+
+
 TODAY = "2026-07-30"
 
 # Fatia D1 (12/08/2026): system_config passou a incluir weekend_buying_cutoff_date.
@@ -66,7 +75,7 @@ class BlockAtLastExpectedBatchTest(unittest.TestCase):
              patch("main.date") as mock_date, \
              patch("main.send_message") as mock_send, \
              patch("main.build_stage_change_message", side_effect=lambda stage, reason: f"stage={stage}"):
-            mock_date.today.return_value.weekday.return_value = 2  # quarta — sem resumo semanal
+            mock_date.fromisoformat.return_value.weekday.return_value = 2  # quarta — sem resumo semanal
             main.main()
 
         # A ÚLTIMA gravação de estágio tem que ser 0 — nunca uma subida
@@ -103,7 +112,7 @@ class BlockAtLastExpectedBatchTest(unittest.TestCase):
              patch("main.date") as mock_date, \
              patch("main.send_message") as mock_send, \
              patch("main.build_stage_change_message", side_effect=lambda stage, reason: f"stage={stage}"):
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
 
         stage_calls = [c.kwargs["stage"] for c in mock_set_state.call_args_list if "stage" in c.kwargs]
@@ -141,7 +150,7 @@ class DelayedScheduleDoesNotNoOpTest(unittest.TestCase):
              patch("main.send_message"), \
              patch("main.build_summary_message", return_value="resumo"):
             mock_process_route.return_value = {"route": route, "status": "no_data", "streak": 0}
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
 
         # Mesmo caindo numa "hora errada" (não simulamos hour nenhum — é
@@ -180,7 +189,7 @@ class DuplicateFireSameDayIsIdempotentTest(unittest.TestCase):
              patch("main.set_weekend_scrape_state"), \
              patch("main.date") as mock_date, \
              patch("main.send_message") as mock_send:
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
 
         mock_process_route.assert_not_called()
@@ -226,7 +235,7 @@ class SettingsAreNotCollapsedToOneUserTest(unittest.TestCase):
              patch("main.set_weekend_scrape_state"), \
              patch("main.date") as mock_date, \
              patch("main.send_message") as mock_send:
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
         return mock_cache, mock_batch, mock_send
 
@@ -271,7 +280,7 @@ class WeekendDiagnosticWarningsTest(unittest.TestCase):
              patch("main.set_weekend_scrape_state"), \
              patch("main.date") as mock_date, \
              patch("main.send_message") as mock_send:
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
         return [c.args[0] for c in mock_send.call_args_list]
 
@@ -316,7 +325,7 @@ class WeekendAlertFanOutTest(unittest.TestCase):
              patch("main.build_package_comparison", return_value=None), \
              patch("main.build_weekend_alert_message",
                    side_effect=lambda r, d, label, c=None: f"msg:{d.get('user_id')}:{label}"):
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
         return mock_send, mock_insert
 
@@ -378,7 +387,7 @@ class WeekendAlertFanOutTest(unittest.TestCase):
                    side_effect=[RuntimeError("400 do PostgREST"), None]) as mock_insert, \
              patch("main.build_package_comparison", return_value=None), \
              patch("main.build_weekend_alert_message", return_value="msg"):
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             with self.assertRaises(SystemExit) as ctx:
                 main.main()
 
@@ -460,7 +469,7 @@ class RouteNotificationModeTest(unittest.TestCase):
              patch("main.build_alert_message", side_effect=lambda r: f"alerta:{r['route']['id']}"), \
              patch("main.build_route_block", side_effect=lambda r: f"bloco:{r['route']['id']}"), \
              patch("main.build_summary_message", side_effect=lambda blocks, notes: f"resumo:{'+'.join(blocks)}"):
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
         return mock_send, mock_insert
 
@@ -517,7 +526,7 @@ class BuyingCutoffFallbackTest(unittest.TestCase):
              patch("main.set_weekend_scrape_state"), \
              patch("main.date") as mock_date, \
              patch("main.send_message") as mock_send:
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
         return [c.args[0] for c in mock_send.call_args_list]
 
@@ -549,7 +558,8 @@ class RadarPriceWriteTest(unittest.TestCase):
 
     def run_main(self, **overrides):
         defaults = dict(
-            get_active_legs_return=[{"id": "leg-1"}, {"id": "leg-2"}],
+            get_active_legs_return=[{"id": "leg-1", "outbound_date": "2026-10-02"},
+                                    {"id": "leg-2", "outbound_date": "2026-10-09"}],
             resolve_radar_leg_prices_return=[
                 {"leg_id": "leg-1", "radar_price": 300.0, "radar_airport": "GIG",
                  "radar_price_at": "2026-09-04T08:00:00+00:00"},
@@ -585,7 +595,7 @@ class RadarPriceWriteTest(unittest.TestCase):
              patch("main.build_precision_comparison_row", return_value={"leg_id": "leg-1"}), \
              patch("main.insert_radar_precision_comparison",
                    side_effect=defaults["insert_radar_precision_comparison_side_effect"]) as mock_insert_cmp:
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
         return mock_update, mock_check, mock_insert_cmp
 
@@ -629,7 +639,7 @@ class RadarPriceWriteTest(unittest.TestCase):
     def test_precision_candidate_report_is_persisted(self):
         candidate = {
             "leg": {"id": "leg-1", "direction": "outbound"}, "travel_date": "2026-10-02",
-            "radar_price": 300.0, "radar_origin": "GIG", "radar_destination": "BSB",
+            "radar_price": 300.0, "radar_origin": "GIG", "radar_destination": "BSB", "radar_airport": "GIG",
         }
         report = {"leg": candidate["leg"], "status": "ok", "price": 310.0, "should_alert": False, "per_user": []}
         _, mock_check, mock_insert_cmp = self.run_main(
@@ -646,7 +656,7 @@ class RadarPriceWriteTest(unittest.TestCase):
         nem derrubar a execução."""
         candidate = {
             "leg": {"id": "leg-1", "direction": "outbound"}, "travel_date": "2026-10-02",
-            "radar_price": 300.0, "radar_origin": "GIG", "radar_destination": "BSB",
+            "radar_price": 300.0, "radar_origin": "GIG", "radar_destination": "BSB", "radar_airport": "GIG",
         }
         report = {"leg": candidate["leg"], "status": "ok", "price": 310.0, "should_alert": False, "per_user": []}
         # Não deve lançar SystemExit nem propagar a exceção.
@@ -660,7 +670,7 @@ class RadarPriceWriteTest(unittest.TestCase):
         order = []
         candidate = {
             "leg": {"id": "leg-1", "direction": "outbound"}, "travel_date": "2026-10-02",
-            "radar_price": 300.0, "radar_origin": "GIG", "radar_destination": "BSB",
+            "radar_price": 300.0, "radar_origin": "GIG", "radar_destination": "BSB", "radar_airport": "GIG",
         }
         report = {"leg": candidate["leg"], "status": "ok", "price": 310.0, "should_alert": False, "per_user": []}
 
@@ -682,7 +692,7 @@ class RadarPriceWriteTest(unittest.TestCase):
              patch("main.set_weekend_scrape_state"), \
              patch("main.date") as mock_date, \
              patch("main.send_message"), \
-             patch("main.get_active_legs", return_value=[{"id": "leg-1"}]), \
+             patch("main.get_active_legs", return_value=[{"id": "leg-1", "outbound_date": "2026-10-02"}]), \
              patch("main.load_radar_grid_for_legs", return_value=(date.today(), [])), \
              patch("main.resolve_radar_leg_prices",
                    return_value=[{"leg_id": "leg-1", "radar_price": 300.0, "radar_airport": "GIG",
@@ -693,7 +703,7 @@ class RadarPriceWriteTest(unittest.TestCase):
              patch("main.log_precision_divergence"), \
              patch("main.build_precision_comparison_row", return_value={"leg_id": "leg-1"}), \
              patch("main.insert_radar_precision_comparison"):
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
 
         self.assertEqual(order, [("write", "leg-1"), ("precision", "leg-1")])
@@ -712,7 +722,7 @@ class RadarPriceWriteTest(unittest.TestCase):
              patch("main.send_message"), \
              patch("main.get_active_legs") as mock_active_legs, \
              patch("main.update_weekend_leg") as mock_update:
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
         mock_active_legs.assert_not_called()
         mock_update.assert_not_called()
@@ -755,7 +765,7 @@ class WeeklySummaryPerUserTest(unittest.TestCase):
                    side_effect=lambda _reports, per_user, _cutoff:
                        "resumo:" + ",".join(f"{u['label']}={u['purchased']}/{u['total']}"
                                             for u in per_user)):
-            mock_date.today.return_value.weekday.return_value = 0  # segunda-feira
+            mock_date.fromisoformat.return_value.weekday.return_value = 0  # segunda-feira
             main.main()
         return mock_counts, mock_send
 
@@ -790,7 +800,7 @@ class WeeklySummaryPerUserTest(unittest.TestCase):
              patch("main.date") as mock_date, \
              patch("main.send_message"), \
              patch("main.get_weekend_leg_counts") as mock_counts:
-            mock_date.today.return_value.weekday.return_value = 2  # quarta
+            mock_date.fromisoformat.return_value.weekday.return_value = 2  # quarta
             main.main()
         mock_counts.assert_not_called()
 

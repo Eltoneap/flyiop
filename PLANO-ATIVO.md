@@ -2404,14 +2404,19 @@ usadas de 10):**
 a partir do GitHub Actions. Uma página nossa não prova que falharia sempre.
 Este desfecho não estava na tabela "Como ler".
 
-**Falta:** Elton decidir o próximo passo.
+**Decisão do Elton (30/12/2026):** continuar na versão atual do `fli`
+(`121d34f`) e seguir com o radar só nas pendentes (seção abaixo).
 
 ---
 
-## Radar só nas pernas pendentes + alerta não confirmado + janela ideal (30/12/2026) — EM ESPERA, não aprovado
+## Radar só nas pernas pendentes + alerta não confirmado (30/12/2026) — FASE 1 em produção, em observação por 7 dias (até 06/01/2027); FASE 2 não iniciada
 
-Espera o resultado do teste acima: se a página pública servir, o próximo
-plano deve ser mais simples.
+**SQL rodado e conferido pelo Elton em 30/12/2026** (`sql/radar_pendentes.sql`),
+antes do push. Voltar atrás: reverter o código, depois
+`sql/radar_pendentes_ROLLBACK.sql`.
+
+**Medida "antes" (30/12/2026):** 36 pernas pendentes no alcance, **0** com preço
+de menos de 24h e **0** com menos de 48h.
 
 **Achados que valem de qualquer forma** (80 runs, 20/11 a 30/12/2026):
 
@@ -2424,10 +2429,76 @@ plano deve ser mais simples.
 - O bloco que começa "hoje" falha entre 21h e 0h de Brasília: o `fli` compara
   com a data UTC. Conta como resposta vazia.
 
-**Decisão do Elton (30/12/2026), alerta não confirmado:** preço do radar
-abaixo do teto e confirmação VAZIA → envia com "NÃO CONFIRMADO: confira no
-site antes de comprar", preço, horário em que o radar viu, aeroporto e link.
-Se a confirmação trouxer preço, vale ele (acima do teto, sem alerta). Só para
-preço do radar com menos de 24h. Não repete para a mesma perna, salvo se cair
-mais ou for confirmado, e não impede o alerta confirmado depois. **Não
-implementada.**
+**Decisões do Elton (30/12/2026):**
+
+- Pendente = fim de semana a partir de `weekend_buying_cutoff_date`
+  (29/01/2027). As pernas de janeiro saem do radar e do lote ao vivo; seguem só
+  na Travelpayouts.
+- Confirmação no mesmo aeroporto em que o radar viu o preço.
+- No máximo 72 consultas ao Google por dia de Brasília: 48 do radar e 24 de
+  confirmação + lote (o lote usa até 12 dessas 24).
+- Recusa (erro 13, HTTP 403/429) é registrada como recusa, nunca como "sem voo".
+- Confirmações interrompidas por recusa ou por 3 vazias: as candidatas não
+  tentadas também saem como NÃO CONFIRMADO, numa mensagem só.
+- Confirmação recusada: o lote ao vivo não roda naquela rodada.
+- Bloco com menos de 7 dias dentro do alcance de 305 fica fora até completar 7.
+
+### Fase 1 — como ficou
+
+- **Radar** (`radar_check.py`): blocos de até 61 dias começando na primeira
+  data pendente. São 8 em 30/12, 10 a partir de 10/01 e 12 a partir de 12/01.
+  Até 8 por rodada, o tentado há mais tempo primeiro; quem foi tentado há menos
+  de 2h espera. 3 vazios seguidos param a rodada, e a próxima continua dos
+  outros. Bloco com qualquer data é gravado; vazio nunca apaga preço. Aviso de
+  anomalia no máximo 1x por dia, com o mesmo texto.
+- **6 disparos por dia**, sem execuções simultâneas. O `main.py` roda mesmo se
+  o radar falhar.
+- **Confirmação antes do lote.** Não reconfirma o que já teve preço há menos de
+  24h, salvo se o radar cair; quem falhou vai para o fim da fila. Para na 1ª
+  recusa ou em 3 vazias seguidas.
+- **Lote ao vivo:** perna sem preço do radar ou ao vivo há mais de 24h volta a
+  avaliar o teto.
+- **Alerta NÃO CONFIRMADO:** regras abaixo; gravado em `alert_log` com
+  `is_unconfirmed = true`, fora do intervalo de repetição do confirmado.
+- **Histórico:** `weekend_radar_reading`, só datas pendentes, só inclusão.
+- **1 consulta = 1 acesso** (`google_query.py`): o `fli` tentava sozinho até 3
+  vezes em erro de rede ou HTTP, e isso furaria o teto. Agora não repete.
+- **Datas:** o bloco de "hoje" não falha mais das 21h à 0h; resumo semanal e
+  início da sequência de bloqueio usam a data de Brasília.
+
+**Escolhas minhas, para o Elton saber:**
+
+- Candidata que sobra pelo **limite** (10 por rodada ou teto do dia) não gera
+  alerta: espera a próxima rodada. Só recusa e 3 vazias geram.
+- Candidata só por "menor preço já visto", acima do teto, nunca gera o não
+  confirmado.
+- Com o radar desligado, o lote também fica limitado a 12 consultas por dia.
+- A primeira rodada do dia passa a ser de madrugada (por volta de 3h23): alertas
+  de rotas flexíveis e o resumo de segunda podem chegar nesse horário.
+
+**Alerta não confirmado, regras:** preço do radar com menos de 24h, dentro da
+janela de compra, não suspeito e abaixo do teto do usuário. Texto "NÃO
+CONFIRMADO: confira no site antes de comprar", com preço, teto, horário de
+Brasília em que o radar viu, aeroporto e link. Se a confirmação trouxer preço,
+vale ele. Só repete se ficar abaixo do menor já avisado como não confirmado nos
+**últimos 7 dias** (ajuste da revisão, 30/12/2026: sem o prazo, um preço baixo
+antigo silenciaria a perna para sempre). Não sai se houver
+alerta de teto confirmado ainda no intervalo de repetição.
+
+**Testes (30/12/2026):** suíte inteira com 439 aprovados e 9 pulados (precisam
+do `fli` v0.11.0), também com a rede bloqueada: nenhuma consulta ao Google. SQL,
+rollback e medida testados num Postgres 16 local descartável.
+
+**Medida de sucesso:** `sql/radar_pendentes_medida.sql`, 1x por dia até
+06/01/2027, comparada com o "antes" acima. **Verificação pendente em produção:** ler os logs das 6 primeiras
+rodadas agendadas.
+
+**Registrado, fora desta fase:** outras contas de data em UTC em
+`dashboard.js:99/661`, `main.py` (`_target_months`, `_days_ahead`) e
+`bot_commands.py:27`.
+
+### Fase 2 — janela ideal de compra (NÃO iniciada)
+
+Números do Elton (30/12/2026): janela de **60 a 160 dias** antes do voo e
+**último aviso a 90 dias** do voo. Precisa estar no ar **antes de 23/01/2027**,
+quando a primeira perna pendente (02/07/2027) chega a 160 dias.

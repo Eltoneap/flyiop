@@ -1,11 +1,18 @@
 # STATE.md — FlyIop
 
-> Atualizado em: 23/11/2026
-> Última sessão: Claude Code (23/11/2026) — alarme de robô parado
+> Atualizado em: 30/12/2026
+> Última sessão: Claude Code (30/12/2026) — teste da página pública do Google
+> Flights executado (não serve por ora; segue o `fli` atual) e **Fase 1 do
+> radar só nas pernas pendentes em produção, em observação por 7 dias (até
+> 06/01/2027)**. SQL rodado em 30/12/2026. Medida "antes": 36 pendentes, 0 com
+> preço de menos de 24h, 0 com menos de 48h. Onde o texto abaixo descrever o
+> radar ou o lote de outro jeito, vale o `PLANO-ATIVO.md`. Fase 2 (janela
+> ideal) precisa estar no ar antes de 23/01/2027.
+> Sessão anterior: Claude Code (23/11/2026) — alarme de robô parado
 > (Healthchecks.io, item 6 da fila) implementado como último step do
 > `daily.yml`, verificação pendente (`PLANO-ATIVO.md`); aba Compras só com
 > futuros e "Minhas compras" conferidos pelo Elton no site publicado.
-> Sessão anterior: Claude Code (21/11/2026, verificação de produção só-leitura
+> Antes: Claude Code (21/11/2026, verificação de produção só-leitura
 > dos runs desde 19/11 + registro) — perna dispensada/Gustavo fora e corte
 > D+1 confirmados no run `44863145046`; `fli` normal; anomalia do radar só
 > na madrugada; primeira divergência real radar×precisão (+13,7%).

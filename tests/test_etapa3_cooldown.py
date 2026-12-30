@@ -14,6 +14,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import main  # noqa: E402
 
 
+def setUpModule():
+    """O teto diário lê `bot_state` no Supabase; aqui começa o dia sem gasto."""
+    for target, kwargs in (("live_check.get_json_state", {"return_value": {}}), ("live_check.set_json_state", {})):
+        patcher = patch(target, **kwargs)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+
+
+
 def iso_days_ago(days: float) -> str:
     return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
 
@@ -150,7 +159,7 @@ class AlertLogWiringTest(unittest.TestCase):
              patch("main.send_message") as mock_send, \
              patch("main.insert_alert_log") as mock_insert_alert, \
              patch("main.build_alert_message", return_value="msg"):
-            mock_date.today.return_value.weekday.return_value = 2  # quarta — sem resumo semanal
+            mock_date.fromisoformat.return_value.weekday.return_value = 2  # quarta — sem resumo semanal
             main.main()
 
         mock_send.assert_called_once_with("msg")
@@ -182,7 +191,7 @@ class AlertLogWiringTest(unittest.TestCase):
              patch("main.insert_alert_log") as mock_insert_alert, \
              patch("main.build_route_block", return_value="bloco"), \
              patch("main.build_summary_message", return_value="resumo"):
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
 
         mock_insert_alert.assert_not_called()
@@ -210,7 +219,7 @@ class AlertLogWiringTest(unittest.TestCase):
              patch("main.insert_weekend_alert_log") as mock_insert_weekend_alert, \
              patch("main.build_package_comparison", return_value=None), \
              patch("main.build_weekend_alert_message", return_value="msg-fds"):
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
 
         mock_send.assert_called_once_with("msg-fds")
@@ -248,7 +257,7 @@ class AlertLogWiringTest(unittest.TestCase):
              patch("main.insert_weekend_alert_log") as mock_insert_weekend_alert, \
              patch("main.build_package_comparison", return_value=None), \
              patch("main.build_weekend_alert_message", return_value="msg-fds"):
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             main.main()
 
         mock_insert_weekend_alert.assert_called_once_with(
@@ -285,7 +294,7 @@ class AlertLogInsertFailureTest(unittest.TestCase):
              patch("main.send_message") as mock_send, \
              patch("main.insert_alert_log", side_effect=RuntimeError("400 do PostgREST")), \
              patch("main.build_alert_message", return_value="msg"):
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             with self.assertRaises(SystemExit) as ctx:
                 main.main()
 
@@ -318,7 +327,7 @@ class AlertLogInsertFailureTest(unittest.TestCase):
                    side_effect=[RuntimeError("400 do PostgREST"), None]) as mock_insert_weekend_alert, \
              patch("main.build_package_comparison", return_value=None), \
              patch("main.build_weekend_alert_message", return_value="msg-fds"):
-            mock_date.today.return_value.weekday.return_value = 2
+            mock_date.fromisoformat.return_value.weekday.return_value = 2
             with self.assertRaises(SystemExit) as ctx:
                 main.main()
 
