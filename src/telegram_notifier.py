@@ -190,7 +190,7 @@ def build_weekend_alert_message(report: dict, decision: dict, who: str | None,
     pacote é 1 cotação round-trip nova, best-effort. None = sem perna irmã
     com preço ainda, comparação não aparece na mensagem."""
     direction = report["direction"]
-    direction_label = "Ida (sexta)" if direction == "outbound" else "Volta (domingo/segunda)"
+    direction_label = "Ida (sexta)" if direction == "outbound" else "Volta (domingo)"
     outbound = report["outbound_date"]
     leg_date = report["date"]
     price = report["price"]
@@ -220,9 +220,6 @@ def build_weekend_alert_message(report: dict, decision: dict, who: str | None,
         lines.append(f"👤 {who}")
 
     date_part = f"🗓 {format_date_br(leg_date)}"
-    if report.get("variant"):
-        variant_label = "domingo" if report["variant"] == "sunday" else "segunda"
-        date_part += f" ({variant_label})"
     stops_label = _stops_label(report.get("transfers"))
     if stops_label:
         date_part += f" · {stops_label}"
@@ -296,6 +293,9 @@ def _brl(value: float) -> str:
     return "R$ " + f"{value:,.2f}".translate(str.maketrans(",.", ".,"))
 
 
+OUTBOUND_HOURS_NOTE = "🛫 Ida saindo a partir das 15h"  # filtro da busca na SerpApi
+
+
 WEEKDAYS_BR = ("segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo")
 
 
@@ -326,6 +326,8 @@ def build_direct_alert_messages(items: list[dict]) -> list[str]:
                 f"📍 {item['airport']}",
                 f"⏳ {item['window']}",
             ]
+            if item["direction"] == "outbound":
+                lines.insert(1, OUTBOUND_HOURS_NOTE)
             if item["suspicious"]:
                 lines.append("🔍 Muito abaixo da média: pode ser erro da fonte")
             lines.append(f'🔗 <a href="{link}">Google Flights</a>')
@@ -347,7 +349,7 @@ def build_window_notice_message(items: list[dict]) -> str:
             f"{u['who']}: " + (f"teto R$ {float(u['ceiling']):.0f}" if u["ceiling"] is not None else "sem teto")
             for u in item["users"]
         )
-        parts.append("\n".join([
+        lines = [
             f"<b>{title}</b>",
             f"<b>{direction} {weekday} {format_date_br(item['date'])} · {item['origin']}→{item['destination']}: "
             f"{_brl(item['price'])}</b>",
@@ -356,7 +358,10 @@ def build_window_notice_message(items: list[dict]) -> str:
             f"👤 {ceilings}",
             f"⏳ {item['window']}",
             f'🔗 <a href="{link}">Google Flights</a>',
-        ]))
+        ]
+        if item["direction"] == "outbound":
+            lines.insert(2, OUTBOUND_HOURS_NOTE)
+        parts.append("\n".join(lines))
     return "\n\n".join(parts)
 
 

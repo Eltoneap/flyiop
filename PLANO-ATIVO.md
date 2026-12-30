@@ -2577,3 +2577,29 @@ Janela de **160 a 60 dias** antes do voo e **último aviso a 90**, em
 - **Todo alerta de voo direto** (SerpApi e Travelpayouts) diz quantos dias faltam
   e se está antes, dentro ou depois da janela.
 - **Primeiro aviso esperado:** 23/01/2027, ida de 02/07/2027 (160 dias).
+
+### Só voos que o Elton consegue pegar — implementado em 30/12/2026, SQL rodado, aguardando o primeiro run
+
+**Decisão do Elton (30/12/2026):** ida só com partida **a partir das 15h**; volta
+**só no domingo**, sem filtro de horário. Substitui o que as seções acima dizem
+sobre domingo e segunda.
+
+- **SerpApi:** na ida, `outbound_times=15,23` (pela documentação, 23 vai até a
+  meia-noite). Resposta com o parâmetro diferente é recusada, como `stops`.
+  Continuam 4 consultas por busca.
+- **Volta:** a segunda saiu do site, dos alertas, do teto, dos filtros, dos avisos
+  da janela e da Travelpayouts. Perna já comprada mantém a data do voo registrado;
+  sem voo registrado, o título segue "Volta (dom ou seg)".
+- **Travelpayouts na ida:** só alerta com partida conhecida (hora com o fuso de
+  Brasília) e a partir das 15h. Fora disso grava o preço, mas não alerta, e o site
+  não o mostra.
+- **Preços antigos da ida:** `sql/ida_a_partir_das_15h.sql` troca o `source` para
+  `serpapi_sem_horario`; robô, site e "menor já visto" não usam essas linhas. O
+  mesmo em `alert_log`, para alerta antigo não segurar o da regra nova. Rodado e
+  conferido pelo Elton em 30/12/2026, antes do push. **Não rodar de novo.**
+- **Compra lançada num trecho só:** "valor lançado na ida/volta" em Compras; no
+  Dashboard, o outro trecho conta como coberto. O total não muda.
+- **Limite conhecido:** o `fli` (reserva, desligado) não filtra horário na ida. Ver
+  isso antes de religá-lo.
+- **Limite conhecido:** o resumo de segunda no Telegram ainda lista preços da
+  Travelpayouts de qualquer horário.

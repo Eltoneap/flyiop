@@ -76,7 +76,7 @@ RADAR_CONFIG_URL = "https://eltoneap.github.io/flyiop/config.html"
 
 def pending_dates_by_direction(legs: list[dict], start: date, end: date) -> dict[tuple[str, str], list[date]]:
     """{(origem, destino): datas de voo pendentes em [start, end]}, em ordem.
-    Volta conta domingo e segunda. GIG e SDU têm sempre as mesmas datas."""
+    Volta conta só o domingo. GIG e SDU têm sempre as mesmas datas."""
     by_direction: dict[tuple[str, str], set[date]] = {pair: set() for pair in RADAR_DIRECTIONS}
     for leg in legs:
         days = {date.fromisoformat(d) for _, d in date_candidates(leg)}
@@ -354,10 +354,7 @@ def select_precision_candidates(legs: list[dict], grid: list[dict], today: date)
     - sem corte: o limite por rodada é de quem confirma, que precisa das que
       sobraram para o alerta não confirmado (30/12/2026).
 
-    Perna de volta é avaliada só na data de leg_travel_date (variante
-    corrente, ou domingo por default) — domingo E segunda não é escopo desta
-    fatia, embora a grade já tenha os dois preços gravados (achado da Etapa
-    0), disponíveis pra uso futuro sem trabalho extra de coleta."""
+    Perna de volta é avaliada só no domingo (leg_travel_date)."""
     window_end = today + timedelta(days=RADAR_WINDOW_DAYS)
     grid_by_key = _grid_index_with_swept_at(grid)
 

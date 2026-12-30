@@ -63,8 +63,8 @@ def window_notice_items(legs: list[dict], grid: list[dict], system_config: dict,
     sent = {(row["leg_id"], row["user_id"], row["kind"]) for row in get_window_notices()}
     items = []
     for leg, best, kind in due:
-        # Quem já recebeu o último não recebe a entrada: perto dos 90 dias, o dia
-        # mais barato da volta pode mudar de domingo para segunda.
+        # Quem já recebeu o último não recebe a entrada, nem se os dias da janela
+        # mudarem em system_config.
         users = [
             {"user_id": user_id, "ceiling": ceiling, "who": user_label(user_id, settings_by_user)}
             for user_id, ceiling in sorted((leg.get("ceilings_by_user") or {}).items())

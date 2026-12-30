@@ -5,7 +5,7 @@ import { buyingWindowAdvice } from './buying-window.js';
 import { weekendTags } from './holidays.js';
 import { legTravelDate, todaySaoPaulo } from './weekend-dates.js';
 import {
-  BUYING_CUTOFF_DATE, attachPrices, formatBrl, isBelowCeiling, lastRobotRun, loadPriceGrid, loadSearchState,
+  BUYING_CUTOFF_DATE, attachPrices, countWithoutPaid, formatBrl, isBelowCeiling, lastRobotRun, loadPriceGrid, loadSearchState,
 } from './leg-price.js';
 
 const DEFAULT_SETTINGS = {
@@ -235,13 +235,13 @@ function escapeHtml(text) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-// Soma só o que tem valor; quem não tem entra na contagem do aviso — nunca
+// Soma só o que tem valor; quem não tem (nem no outro trecho) entra na contagem do aviso — nunca
 // some do total em silêncio (total parcial + "(N sem valor informado)").
 function paidSummary(legs) {
   const withValue = legs.filter((l) => l.paid_price != null && l.paid_price !== '');
   return {
     total: withValue.reduce((sum, l) => sum + Number(l.paid_price), 0),
-    missing: legs.length - withValue.length,
+    missing: countWithoutPaid(legs),
   };
 }
 
@@ -424,7 +424,7 @@ function renderOrcamento(weekends) {
   section.innerHTML = `
     <h2>Orçamento</h2>
     <p class="stat-big">${formatBrl(totalPaid)}</p>
-    <p class="price-meta">gasto até agora, a partir de ${formatDateBrShort(BUYING_CUTOFF_DATE)} (com base em ${withPaid.length} perna${withPaid.length === 1 ? '' : 's'} com valor registrado)</p>
+    <p class="price-meta">gasto até agora, a partir de ${formatDateBrShort(BUYING_CUTOFF_DATE)} · ${purchased.length} perna${purchased.length === 1 ? ' comprada' : 's compradas'}, ${countWithoutPaid(purchased)} sem valor</p>
     <p class="price-meta">${estimateLine}</p>
   `;
 }
@@ -743,8 +743,8 @@ async function initPage(session) {
       .select('leg_id, purchased_airline, purchased_airport, purchased_departure_time')
       .eq('user_id', session.user.id) // defesa em profundidade, além da RLS
       .then((res) => res, (err) => ({ data: null, error: err })),
-    // Horário do preço da Travelpayouts, que a view não traz.
-    supabase.from('weekend_legs').select('id, current_price_at')
+    // Horário do preço e do voo da Travelpayouts, que a view não traz.
+    supabase.from('weekend_legs').select('id, current_price_at, current_departure_time')
       .then((res) => res, (err) => ({ data: null, error: err })),
   ]);
 
@@ -767,10 +767,11 @@ async function initPage(session) {
   // função deste arquivo referencia leg.id. purchased_snapshot no mesmo
   // formato de compras.js, que é o que legTravelDate (weekend-dates.js) lê.
   if (legPriceTimes?.error) console.error('Erro ao carregar horário dos preços:', legPriceTimes.error);
-  const priceAtByLeg = Object.fromEntries((legPriceTimes?.data || []).map((r) => [r.id, r.current_price_at]));
+  const timesByLeg = Object.fromEntries((legPriceTimes?.data || []).map((r) => [r.id, r]));
   const legsByWeekend = {};
   for (const row of legRows || []) {
-    row.current_price_at = priceAtByLeg[row.leg_id] ?? null;
+    row.current_price_at = timesByLeg[row.leg_id]?.current_price_at ?? null;
+    row.current_departure_time = timesByLeg[row.leg_id]?.current_departure_time ?? null;
     row.purchased_snapshot = snapshotByLeg[row.leg_id] || null;
     (legsByWeekend[row.weekend_id] ??= []).push(row);
   }

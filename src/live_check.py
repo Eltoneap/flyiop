@@ -173,12 +173,8 @@ def check_live_price(origin: str, destination: str, travel_date: str) -> dict | 
 
 def leg_travel_date(leg: dict) -> str:
     """Data usada tanto pro filtro de janela quanto pro desempate de
-    prioridade — a data da perna em si (ida: sexta; volta: variante
-    conhecida, ou domingo por default)."""
-    if leg["direction"] == "outbound":
-        return leg["outbound_date"]
-    variant = leg.get("current_variant") or "sunday"
-    return leg["return_sunday"] if variant == "sunday" else leg["return_monday"]
+    prioridade — a data da perna em si (ida: sexta; volta: domingo)."""
+    return leg["outbound_date"] if leg["direction"] == "outbound" else leg["return_sunday"]
 
 
 def has_fresh_price(leg: dict) -> bool:
@@ -368,7 +364,7 @@ def check_and_evaluate_leg(leg: dict, system_settings: dict, settings_by_user: d
     idêntica à de antes desta fatia."""
     direction = leg["direction"]
     travel_date = leg_travel_date(leg)
-    variant = None if direction == "outbound" else (leg.get("current_variant") or "sunday")
+    variant = None if direction == "outbound" else "sunday"
 
     def query_params(airport: str) -> tuple[str, str]:
         return (airport, BSB) if direction == "outbound" else (BSB, airport)

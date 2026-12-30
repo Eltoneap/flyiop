@@ -37,7 +37,7 @@ def row(origin, destination, day, price):
 
 
 GRID = [row("GIG", "BSB", FRIDAY, 361), row("BSB", "GIG", FRIDAY + timedelta(days=2), 420),
-        row("BSB", "SDU", FRIDAY + timedelta(days=3), 390)]
+        row("BSB", "SDU", FRIDAY + timedelta(days=3), 390)]  # segunda: nunca vale
 
 
 def before(days, flight=FRIDAY):
@@ -78,9 +78,9 @@ class WhenTest(unittest.TestCase):
         self.assertEqual(items([leg()], before(80), sent + [notice(leg()["id"], "a", "last")]), [])
 
     def test_entry_never_comes_after_the_last(self):
-        # Volta: último saiu pelo domingo (90 dias); a segunda, mais barata, está a 91.
+        # O último já saiu e os dias da janela mudaram: não volta a dizer "entrou".
         back = leg("return")
-        today = before(91, FRIDAY + timedelta(days=3))
+        today = before(91, FRIDAY + timedelta(days=2))
         self.assertEqual(items([back], today)[0]["kind"], "entry")
         self.assertEqual(items([back], today, [notice(back["id"], "a", "last")]), [])
 
@@ -109,8 +109,9 @@ class MessageTest(unittest.TestCase):
         self.assertEqual(len(found), 1)  # a volta só chega a 160 dias depois
         both = items([leg(), leg("return")], before(150))
         text = telegram_notifier.build_window_notice_message(both)
-        self.assertIn("Volta segunda 05/07/2027 · BSB→SDU: R$ 390,00", text)
-        self.assertNotIn("420", text)
+        self.assertIn("Volta domingo 04/07/2027 · BSB→GIG: R$ 420,00", text)
+        self.assertNotIn("390", text)
+        self.assertEqual(text.count("Ida saindo a partir das 15h"), 1)  # só na ida
         self.assertIn("ÚLTIMO AVISO", telegram_notifier.build_window_notice_message(items([leg()], before(90))))
 
     def test_lowest_never_above_the_current_price(self):

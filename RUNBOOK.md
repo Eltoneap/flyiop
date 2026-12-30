@@ -16,7 +16,8 @@ update system_config set price_source = 'none', updated_at = now();
 - `serpapi`: normal.
 - `none`: nenhuma consulta de voo direto; Travelpayouts segue.
 - `fli`: reserva. Religa radar, confirmação e lote, que ainda obedecem aos
-  próprios kill-switches abaixo.
+  próprios kill-switches abaixo. **Não filtra a ida por horário:** pode alertar
+  voo de manhã, e o site não mostra o preço dele na ida.
 
 Consultas do mês, última varredura e último sucesso (limite de 248 por mês):
 ```sql

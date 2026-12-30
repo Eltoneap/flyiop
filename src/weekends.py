@@ -1,8 +1,8 @@
 """Alvo Fins de Semana RIO↔BSB — pernas desacopladas (revisão de 23/07/2026).
 
 Ida e volta são alvos independentes ("pernas"): cada weekend gera uma perna
-'outbound' (sexta, GIG/SDU→BSB) e uma perna 'return' (domingo OU segunda,
-BSB→GIG/SDU, a mais barata das duas vence), cada uma com seu próprio preço,
+'outbound' (sexta, GIG/SDU→BSB, saindo a partir das 15h) e uma perna 'return'
+(domingo, BSB→GIG/SDU; a segunda saiu em 30/12/2026), cada uma com seu próprio preço,
 histórico, teto e status de compra. Motivo da mudança: exigir ida+volta como
 um evento único (o modelo anterior) multiplicava a raridade do cache — nem
 o código de cidade RIO (que agrega GIG+SDU) trazia cobertura suficiente.
@@ -61,6 +61,7 @@ SDU = "SDU"
 AIRPORTS = (GIG, SDU)
 BSB = "BSB"
 CURRENCY = "BRL"
+OUTBOUND_FROM_HOUR = 15  # antes disso o Elton não consegue embarcar (30/12/2026)
 REQUEST_DELAY_SECONDS = 0.3
 MONTH_QUERY_LIMIT = 200  # a API ordena por preço, não por data — limite alto
 # aumenta a chance da data exata da perna aparecer entre os resultados do mês.
@@ -98,35 +99,24 @@ def pending_legs(legs: list[dict], buying_cutoff: str) -> list[dict]:
     return [leg for leg in legs if leg["outbound_date"] >= buying_cutoff]
 
 
-def cheapest_entry(entries: list[dict]) -> dict | None:
-    if not entries:
-        return None
-    return min(entries, key=lambda e: float(e["price"]))
-
-
 def relevant_months(leg: dict) -> list[str]:
-    """Meses (YYYY-MM) que precisam ser consultados pra essa perna.
-    'outbound' tem 1 data só; 'return' pode ter domingo e segunda em meses
-    diferentes se o fim de semana cair na virada do mês."""
-    if leg["direction"] == "outbound":
-        return [leg["outbound_date"][:7]]
-    return sorted({leg["return_sunday"][:7], leg["return_monday"][:7]})
+    """Meses (YYYY-MM) que precisam ser consultados pra essa perna."""
+    return sorted({d[:7] for _, d in date_candidates(leg)})
 
 
 def date_candidates(leg: dict) -> list[tuple[str | None, str]]:
     """[(variante, data)] a checar pra essa perna. 'outbound' não tem
-    variante (só existe 1 data possível); 'return' tem domingo e segunda."""
+    variante; 'return' é só o domingo (decisão do Elton, 30/12/2026)."""
     if leg["direction"] == "outbound":
         return [(None, leg["outbound_date"])]
-    return [("sunday", leg["return_sunday"]), ("monday", leg["return_monday"])]
+    return [("sunday", leg["return_sunday"])]
 
 
 def future_date_candidates(leg: dict, today: str) -> list[tuple[str | None, str]]:
     """`date_candidates` sem as datas ANTERIORES a `today` (ISO, BRT) — a
     própria data de hoje fica. É o que a varredura de cache pode avaliar
     (19/11/2026): a margem D+1 de `get_active_legs` mantém na lista a perna de
-    ontem, e o domingo de uma volta continua candidato até a segunda — sem
-    este corte, uma entrada da Travelpayouts com data já passada podia casar
+    ontem — sem este corte, uma entrada da Travelpayouts com data já passada podia casar
     e virar avaliação (e alerta) de voo que já saiu. Lista vazia = a perna
     inteira já passou."""
     return [(variant, d) for variant, d in date_candidates(leg) if d >= today]
@@ -142,31 +132,45 @@ def fetch_leg_month_entries(month: str, airport: str, direction: str) -> list[di
     return get_prices_for_dates(origin, destination, CURRENCY, departure_at=month, one_way=True, limit=MONTH_QUERY_LIMIT)
 
 
-def _nonstop_then_price(entry: dict) -> tuple[bool, float]:
-    """Voo direto tem preferência (30/12/2026): só na falta dele fica o mais
-    barato com escala, que grava preço mas não alerta
-    (main.travelpayouts_may_alert)."""
-    return entry.get("transfers") != 0, float(entry["price"])
+def departure_time(entry: dict) -> str | None:
+    """Partida no horário de Brasília, sem fuso (como o `fli` grava), ou None se
+    a fonte não trouxe hora com o fuso daqui: hora duvidosa é desconhecida."""
+    try:
+        at = datetime.fromisoformat(entry.get("departure_at") or "")
+    except ValueError:
+        return None
+    return at.replace(tzinfo=None).isoformat() if at.utcoffset() == timedelta(hours=-3) else None
 
 
-def match_leg_entries(entries: list[dict], target_date: str) -> dict | None:
-    """Entre as entradas do mês, a mais barata (direta, se houver) cuja data de partida bate
+def is_catchable(direction: str, departure: str | None) -> bool:
+    """O Elton consegue pegar este voo? Ida: só com partida conhecida e a partir
+    das 15h. Volta: qualquer horário (decisão dele, 30/12/2026)."""
+    return direction == "return" or (departure is not None and int(departure[11:13]) >= OUTBOUND_FROM_HOUR)
+
+
+def _entry_rank(entry: dict, direction: str) -> tuple[bool, bool, float]:
+    """Primeiro voo direto que dá para pegar. Na falta dele, o resto grava
+    preço, mas não alerta (main.travelpayouts_may_alert)."""
+    nonstop, catchable = entry.get("transfers") == 0, is_catchable(direction, departure_time(entry))
+    return not (nonstop and catchable), not nonstop, float(entry["price"])
+
+
+def match_leg_entries(entries: list[dict], target_date: str, direction: str) -> dict | None:
+    """Entre as entradas do mês, a melhor (`_entry_rank`) cuja data de partida bate
     EXATAMENTE com a perna. Sem tolerância de data — match exato ou nada.
     One-way: a data relevante é sempre departure_at (não há return_at)."""
     matches = [e for e in entries if (e.get("departure_at") or "")[:10] == target_date]
-    return min(matches, key=_nonstop_then_price, default=None)
+    return min(matches, key=lambda e: _entry_rank(e, direction), default=None)
 
 
 def leg_expiry_date(leg: dict) -> str:
     """Última data em que essa perna, especificamente, ainda faz sentido
-    monitorar: a própria data de ida, ou (pra volta) `return_monday` — o
-    candidato mais tardio entre domingo/segunda, cobrindo os dois mesmo sem
-    `current_variant` decidido ainda. Ida e volta expiram de forma
+    monitorar: a própria data de ida, ou (pra volta) o domingo. Ida e volta expiram de forma
     independente (Parte 9, 28/07/2026) — antes, as duas expiravam junto pela
     data de ida do weekend, cortando a perna de volta 2-3 dias cedo demais."""
     if leg["direction"] == "outbound":
         return leg["outbound_date"]
-    return leg["return_monday"]
+    return leg["return_sunday"]
 
 
 # Diagnóstico da última carga de pernas, para o aviso único por execução em
@@ -313,7 +317,8 @@ def evaluate_and_record_leg_price(leg: dict, system_settings: dict, settings_by_
     o current_price/alerta); 'cache' virou conferidor secundário, mas grava
     exatamente do mesmo jeito (histórico registra as duas fontes).
     `airline`/`departure_time` (Parte 9, 28/07/2026): só a fonte 'live' (fli)
-    devolve esses campos — a Travelpayouts ('cache') não, ficam None ali.
+    devolve a companhia; o horário vem também da Travelpayouts ('cache'),
+    quando ela o informa (30/12/2026).
 
     Fatia D4 (15/08/2026) — LINHA DE CORTE ENTRE O QUE É DO MERCADO E O QUE É
     DE QUEM OLHA, e ela é visível na ordem do corpo abaixo:
@@ -348,7 +353,7 @@ def evaluate_and_record_leg_price(leg: dict, system_settings: dict, settings_by_
     if direction == "outbound":
         leg_date = leg["outbound_date"]
     else:
-        leg_date = leg["return_sunday"] if variant == "sunday" else leg["return_monday"]
+        leg_date = leg["return_sunday"]
 
     insert_weekend_leg_price(leg_id, price, airport, variant, source, transfers, airline, departure_time)
 
@@ -556,6 +561,7 @@ def evaluate_and_record_leg_price(leg: dict, system_settings: dict, settings_by_
         "airport": airport,
         "variant": variant,
         "transfers": transfers,
+        "departure_time": departure_time,
         "source": source,
         "suspicious": suspicious,
         # Uma decisão POR USUÁRIO (Fatia D4): `reason`/`is_ceiling_hit`/
@@ -643,8 +649,7 @@ def evaluate_unconfirmed_alert(candidate: dict, system_settings: dict,
 
 def process_weekend_leg(leg: dict, system_settings: dict, settings_by_user: dict[str, dict],
                         month_cache: dict, today: str | None = None) -> dict:
-    """Filtra localmente as entradas já buscadas pra essa perna (1 ou 2 datas
-    candidatas × 2 aeroportos) e delega a gravação/avaliação pra
+    """Filtra localmente as entradas já buscadas pra essa perna (2 aeroportos) e delega a gravação/avaliação pra
     evaluate_and_record_leg_price (fonte 'cache').
 
     `today` (ISO, BRT): quando informado, só casa datas candidatas >= today
@@ -664,7 +669,7 @@ def process_weekend_leg(leg: dict, system_settings: dict, settings_by_user: dict
             for variant, target_date in candidates:
                 if target_date[:7] != month:
                     continue
-                best = match_leg_entries(entries, target_date)
+                best = match_leg_entries(entries, target_date, direction)
                 if best is not None:
                     found.append((airport, variant, target_date, best))
 
@@ -673,12 +678,13 @@ def process_weekend_leg(leg: dict, system_settings: dict, settings_by_user: dict
         insert_weekend_leg_run_log(leg_id, "no_data")
         return {"leg": leg, "status": "no_data"}
 
-    airport, variant, _matched_date, best = min(found, key=lambda f: _nonstop_then_price(f[3]))
+    airport, variant, _matched_date, best = min(found, key=lambda f: _entry_rank(f[3], direction))
     price = float(best["price"])
     transfers = best.get("transfers")
 
     return evaluate_and_record_leg_price(
-        leg, system_settings, settings_by_user, price, airport, variant, transfers, "cache"
+        leg, system_settings, settings_by_user, price, airport, variant, transfers, "cache",
+        departure_time=departure_time(best),
     )
 
 
@@ -710,7 +716,7 @@ def process_all_weekend_legs(system_settings: dict, settings_by_user: dict[str, 
     for leg in legs:
         for month in relevant_months(leg):
             if not any(d[:7] == month for _, d in future_date_candidates(leg, today)):
-                continue  # mês só da data que já passou (volta na virada do mês)
+                continue  # a data já passou
             for airport in AIRPORTS:
                 fetch_keys.add((month, airport, leg["direction"]))
 
@@ -723,6 +729,9 @@ def process_all_weekend_legs(system_settings: dict, settings_by_user: dict[str, 
             entries = fetch_leg_month_entries(month, airport, direction)
             month_cache[key] = entries
             print(f"[pernas {direction} {airport} {month}] {len(entries)} entradas")
+            unknown = [e.get("departure_at") for e in entries if departure_time(e) is None]
+            if direction == "outbound" and unknown:
+                print(f"[pernas {direction} {airport} {month}] {len(unknown)} sem horário confiável, ex.: {unknown[0]}")
         except Exception:
             print(f"[pernas {direction} {airport} {month}] ERRO ao buscar:\n{traceback.format_exc()}")
             month_cache[key] = None

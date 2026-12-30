@@ -81,6 +81,7 @@ from weekends import (
     LEG_LOAD_DIAGNOSTICS,
     evaluate_unconfirmed_alert,
     get_active_legs,
+    is_catchable,
     pending_legs,
     process_all_weekend_legs,
     resolve_buying_cutoff,
@@ -481,12 +482,15 @@ def send_direct_alerts(items: list[dict], settings_by_user: dict[str, dict]) -> 
 
 
 def travelpayouts_may_alert(report: dict, fresh_direct_leg_ids: set[str]) -> bool:
-    """Travelpayouts só alerta voo direto, e nunca passa na frente de preço da
-    SerpApi com menos de 24h (30/12/2026). Escala não informada conta como
-    escala. As outras fontes não passam por esta regra."""
+    """Travelpayouts só alerta voo direto que dá para pegar (ida: partida
+    conhecida, a partir das 15h), e nunca passa na frente de preço da SerpApi
+    com menos de 24h (30/12/2026). Escala não informada conta como escala. As
+    outras fontes não passam por esta regra."""
     if report.get("source") != "cache":
         return True
-    return report.get("transfers") == 0 and report["leg"]["id"] not in fresh_direct_leg_ids
+    return (report.get("transfers") == 0
+            and is_catchable(report["leg"]["direction"], report.get("departure_time"))
+            and report["leg"]["id"] not in fresh_direct_leg_ids)
 
 
 def load_fresh_direct_leg_ids(legs: list[dict], today: str) -> set[str]:
@@ -827,7 +831,7 @@ def main() -> None:
     for wr in to_alert:
         if not travelpayouts_may_alert(wr, fresh_direct_leg_ids):
             print(f"[perna {wr['leg']['id']}] alerta da Travelpayouts segurado: "
-                  "com escala, ou a SerpApi tem preço de menos de 24h")
+                  "com escala, ida antes das 15h ou sem horário, ou a SerpApi tem preço de menos de 24h")
             continue
         comparison = build_package_comparison(wr, system_config)
         if wr.get("transfers") == 0:

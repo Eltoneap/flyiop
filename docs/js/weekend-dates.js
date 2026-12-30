@@ -17,12 +17,14 @@ export function todaySaoPaulo(now = new Date()) {
 // - ida: a sexta do fim de semana;
 // - volta comprada: a data do voo registrado na compra (snapshot do próprio
 //   usuário, `purchased_departure_time`, convertido para o fuso de SP);
-// - volta não comprada: a variante que o robô escolheu (domingo/segunda);
-// - variante ainda indefinida: segunda, a mais tardia — nunca esconde cedo.
+// - volta comprada sem voo registrado: a variante que o robô escolheu ou, sem
+//   ela, a segunda, a mais tardia — nunca esconde cedo;
+// - volta não comprada: o domingo (decisão de 30/12/2026).
 export function legTravelDate(leg, weekend) {
   if (leg.direction === 'outbound') return weekend.outbound_date;
+  if (leg.status !== 'purchased') return weekend.return_sunday;
   const bought = leg.purchased_snapshot?.purchased_departure_time;
-  if (leg.status === 'purchased' && bought) {
+  if (bought) {
     const d = new Date(bought);
     if (!Number.isNaN(d.getTime())) return todaySaoPaulo(d);
   }

@@ -16,6 +16,9 @@ import requests
 SERPAPI_URL = "https://serpapi.com/search.json"
 SERPAPI_TIMEOUT_SECONDS = (10, 90)
 SERPAPI_MAX_RANGE_DAYS = 200  # limite da engine, contando as duas pontas
+# Hora de partida, começo e fim (30/12/2026). Pela documentação, cada número é o
+# começo de uma hora e o fim entra inteiro: 15,23 vai das 15h à meia-noite.
+DEPART_FROM_15H = "15,23"
 NONSTOP_ONLY = "1"  # 0 = qualquer, 1 = só direto, 2 = até 1 parada, 3 = até 2
 
 # Erros da conta: as próximas consultas falhariam do mesmo jeito.
@@ -44,9 +47,11 @@ def _without_key(text, api_key: str) -> str:
     return text[:200]
 
 
-def fetch_calendar(origin: str, destination: str, start: date, end: date, api_key: str) -> dict[str, float]:
+def fetch_calendar(origin: str, destination: str, start: date, end: date, api_key: str,
+                   outbound_times: str | None = None) -> dict[str, float]:
     """{data ISO: menor preço em reais de voo direto, só ida}. Data sem voo
-    direto não aparece. Qualquer problema vira `SerpApiError`."""
+    direto (no horário pedido em `outbound_times`, se houver) não aparece.
+    Qualquer problema vira `SerpApiError`."""
     params = {
         "engine": "google_flights_calendar",
         "departure_id": origin,
@@ -62,6 +67,8 @@ def fetch_calendar(origin: str, destination: str, start: date, end: date, api_ke
         "travel_class": "1",  # econômica
         "api_key": api_key,
     }
+    if outbound_times:
+        params["outbound_times"] = outbound_times
     failure = None
     response = None
     try:
@@ -90,8 +97,8 @@ def fetch_calendar(origin: str, destination: str, start: date, end: date, api_ke
 
     # Se a SerpApi disser que usou outro filtro, o preço não serve.
     used = body.get("search_parameters") or {}
-    for name in ("stops", "currency", "type"):
-        if name in used and str(used[name]) != params[name]:
+    for name in ("stops", "currency", "type", "outbound_times"):
+        if name in params and name in used and str(used[name]) != params[name]:
             raise SerpApiError("a SerpApi ignorou um filtro da consulta", name)
 
     prices = {}

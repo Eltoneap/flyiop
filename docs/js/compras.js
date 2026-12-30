@@ -3,7 +3,7 @@ import { requireAuth, wireLogout } from './auth-guard.js';
 import { weekendTags } from './holidays.js';
 import { isWeekendPast, legTravelDate, todaySaoPaulo } from './weekend-dates.js';
 import {
-  attachPrices, formatBrl, isBelowCeiling, loadPriceGrid, loadSearchState, updatedCounts,
+  attachPrices, countWithoutPaid, formatBrl, isBelowCeiling, loadPriceGrid, loadSearchState, searchDate, updatedCounts,
 } from './leg-price.js';
 
 const VALID_FILTERS = ['todas', 'abaixo-do-teto', 'sem-preco', 'feriado-alta-temporada', 'proximos-60-dias'];
@@ -74,15 +74,15 @@ function legLabel(leg, weekend) {
     return { title: 'Ida (sex)', date: weekend.outbound_date };
   }
   // Volta comprada com voo registrado (STATE item 8, 20/11/2026): o título usa
-  // a data/dia do voo de verdade (ex.: qua 10/02), não a variante dom/seg do
-  // robô. Mesma regra de data da aba "já passou" (legTravelDate).
+  // a data/dia do voo de verdade (ex.: seg 08/02), não o domingo. Mesma regra
+  // de data da aba "já passou" (legTravelDate).
   if (leg.status === 'purchased' && leg.purchased_snapshot?.purchased_departure_time) {
     const date = legTravelDate(leg, weekend);
     return { title: `Volta (${weekdayShortPt(date)})`, date };
   }
-  // A data de cada dia aparece na linha do próprio preço; `date` (a mais barata)
-  // só pré-preenche a confirmação de compra.
-  return { title: 'Volta (dom ou seg)', date: null, suggestedDate: leg.price.best?.date ?? null };
+  // Comprada sem voo registrado: pode ter sido na segunda, então não afirma o dia.
+  if (leg.status === 'purchased') return { title: 'Volta (dom ou seg)', date: null };
+  return { title: 'Volta (dom)', date: weekend.return_sunday };
 }
 
 async function updateLegState(legId, fields) {
@@ -177,46 +177,35 @@ function legStatusBadge(leg) {
   return { cls: 'neutral', text: `Monitorando · ${pct}% acima do teto` };
 }
 
-// Título, um único aviso de situação e o preço (30/12/2026). Na volta, uma
-// linha por dia, o mais barato em destaque. Comprada: só o valor pago.
-function legPriceHtml(leg) {
+// Um único aviso de situação e o preço (30/12/2026). Comprada: só o valor pago.
+function legPriceHtml(leg, weekend) {
   if (leg.status === 'purchased') {
     const paid = leg.paid_price != null
       ? `${formatBrl(leg.paid_price)}<small class="leg-price-note">você pagou</small>`
-      : '<small class="leg-price-note">valor não informado</small>';
+      : `<small class="leg-price-note">${leg.paid_in ? `valor lançado na ${leg.paid_in}` : 'valor não informado'}</small>`;
     return `<div class="leg-day"><span class="leg-price leg-price--paid">${paid}</span></div>`;
   }
 
-  const { best, days, status } = leg.price;
+  const { best, status } = leg.price;
   const tone = status.kind === 'old' || leg.status === 'dismissed' ? 'leg-price--old'
     : isBelowCeiling(leg) ? 'leg-price--below' : 'leg-price--above';
-  const isReturn = leg.direction === 'return';
-  const rows = days.map(({ date, option, availableFrom }) => {
-    const airportHtml = option ? `<span class="leg-airport">${escapeAttr(option.airport)}</span>` : '';
-    // Na volta o aeroporto vai sob a data: ao lado do preço não cabe no celular.
-    const dayLabel = isReturn
-      ? `<span class="leg-day-label">${weekdayShortPt(date)} ${formatDateBr(date)}${airportHtml}</span>` : '';
-    const airport = option?.airport ?? best?.airport ?? 'GIG';
-    const link = `<a class="small leg-buy-link" href="${legDayLink(leg, date, airport)}" target="_blank" rel="noopener">Ver/comprar</a>`;
-    let price = '';
-    if (option) {
-      const size = option === best ? 'leg-price--best' : 'leg-price--other';
-      price = `<span class="leg-price ${tone} ${size}">${formatBrl(option.price)}</span>${isReturn ? '' : airportHtml}`;
-    } else if (best) {
-      price = `<span class="leg-airport">${availableFrom ? `a partir de ${formatDateBr(availableFrom)}` : 'sem preço recente'}</span>`;
-    }
-    return `<div class="leg-day">${dayLabel}${price}${link}</div>`;
-  }).join('');
-
+  const link = legDayLink(leg, searchDate(leg, weekend), best?.airport ?? 'GIG');
+  // Só a busca da SerpApi garante voo direto a partir das 15h.
+  const hours = leg.direction === 'outbound' && (!best || best.serpapi)
+    ? '<div class="leg-hours">voo direto, a partir das 15h</div>' : '';
   return `
     <div class="leg-status leg-status--${status.kind}">
       <strong>${status.title}</strong>${status.detail ? `<span>${status.detail}</span>` : ''}
     </div>
-    ${rows}`;
+    <div class="leg-day">
+      ${best ? `<span class="leg-price leg-price--best ${tone}">${formatBrl(best.price)}</span><span class="leg-airport">${escapeAttr(best.airport)}</span>` : ''}
+      <a class="small leg-buy-link" href="${link}" target="_blank" rel="noopener">Ver/comprar</a>
+    </div>
+    ${hours}`;
 }
 
 function renderLegRow(leg, weekend) {
-  const { title, date, suggestedDate } = legLabel(leg, weekend);
+  const { title, date } = legLabel(leg, weekend);
   const isPurchased = leg.status === 'purchased';
   const isDismissed = leg.status === 'dismissed';
   const row = document.createElement('div');
@@ -238,7 +227,7 @@ function renderLegRow(leg, weekend) {
     <div class="leg-row-main">
       <span class="leg-title">${title}${date ? ' ' + formatDateBr(date) : ''}</span>
     </div>
-    ${legPriceHtml(leg)}
+    ${legPriceHtml(leg, weekend)}
     ${sharedHtml}
     <div class="leg-row-controls">
       <label class="leg-ceiling-label">
@@ -507,11 +496,11 @@ function renderLegRow(leg, weekend) {
     // monitorado, a data precisa vir junto — senão o painel nasce num estado
     // que a própria validação de baixo bloqueia (hora sem data). Cadeia:
     // snapshot → data da perna → data crua do voo monitorado → vazio.
-    // Companhia e hora do robô só valem se forem da mesma data sugerida.
-    const legDate = date ?? suggestedDate ?? robotDate;
-    const sameFlight = robotDate != null && robotDate === legDate;
+    // Companhia e hora do robô só valem se forem do voo do preço à mostra: o da
+    // SerpApi vem sem elas, e pode ser outro voo do mesmo dia.
+    const sameFlight = robotDate === date && leg.price.best?.serpapi === false;
     airlineInput.value = snapshot?.purchased_airline ?? (sameFlight ? leg.current_airline : null) ?? '';
-    dateInput.value = snapshotParts.date ?? legDate ?? '';
+    dateInput.value = snapshotParts.date ?? date ?? '';
     timeInput.value = snapshotParts.time ?? (sameFlight ? robotTime : null) ?? '';
     const getSelectedAirport = wireAirportToggle(
       airportButtons,
@@ -637,9 +626,16 @@ function weekendPaidTotal(legs) {
   if (paidValues.length === 0) return null;
   const total = paidValues.reduce((sum, v) => sum + Number(v), 0);
   // Perna dispensada não é compra que falta — o total é "pago" quando toda
-  // perna COMPRADA tem valor.
-  const label = paidValues.length === purchased.length ? 'total pago' : 'total parcial';
+  // perna COMPRADA tem valor, nela ou lançado no outro trecho.
+  const label = countWithoutPaid(legs) === 0 ? 'total pago' : 'total parcial';
   return { total, label };
+}
+
+// '02/07 → 04/07'. Volta comprada: a data do voo de verdade.
+function weekendDatesText(weekend, returnLeg) {
+  const { date } = returnLeg ? legLabel(returnLeg, weekend) : { date: weekend.return_sunday };
+  const back = date ? formatDateBr(date) : `${formatDateBr(weekend.return_sunday)} ou ${formatDateBr(weekend.return_monday)}`;
+  return `${formatDateBr(weekend.outbound_date)} → ${back}`;
 }
 
 function renderCard(weekend) {
@@ -679,16 +675,18 @@ function renderCard(weekend) {
     return '<span class="badge high-season" title="Alta temporada — dificilmente fica abaixo do teto padrão">☀️ alta temporada</span>';
   }).join('');
 
+  const outboundLeg = legs.find((leg) => leg.direction === 'outbound');
+  const returnLeg = legs.find((leg) => leg.direction === 'return');
+  const datesText = weekendDatesText(weekend, returnLeg);
+
   const header = document.createElement('div');
   header.className = 'weekend-card-header';
   header.innerHTML = `
-    <h3>${formatDateBr(weekend.outbound_date)} → ${formatDateBr(weekend.return_sunday)} ou ${formatDateBr(weekend.return_monday)} ${badges}</h3>
+    <h3>${datesText} ${badges}</h3>
     <span class="price-meta">${urgency} · <span class="count ${progressClass ? `count-${progressClass}` : ''}">${countText}</span></span>
   `;
   card.appendChild(header);
 
-  const outboundLeg = legs.find((leg) => leg.direction === 'outbound');
-  const returnLeg = legs.find((leg) => leg.direction === 'return');
   if (outboundLeg) card.appendChild(renderLegRow(outboundLeg, weekend));
   if (returnLeg) card.appendChild(renderLegRow(returnLeg, weekend));
 
@@ -698,7 +696,7 @@ function renderCard(weekend) {
     doneHead.className = 'card-done-head';
     doneHead.innerHTML = `
       <div class="card-done-left">
-        <div class="card-done-dates">✓ ${formatDateBr(weekend.outbound_date)} → ${formatDateBr(weekend.return_sunday)} ou ${formatDateBr(weekend.return_monday)}</div>
+        <div class="card-done-dates">✓ ${datesText}</div>
         <div class="card-done-sub">${countText} · ida e volta resolvidas</div>
       </div>
       ${paidTotal ? `<div class="card-done-total">${formatBrl(paidTotal.total)}<small>${paidTotal.label}</small></div>` : ''}

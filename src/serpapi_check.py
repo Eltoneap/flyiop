@@ -25,7 +25,7 @@ from radar_check import (
 )
 from rules import cooldown_blocks_alert, is_suspicious_price
 from scrape_schedule import current_brt_date
-from serpapi_client import SERPAPI_MAX_RANGE_DAYS, SerpApiError, fetch_calendar
+from serpapi_client import DEPART_FROM_15H, SERPAPI_MAX_RANGE_DAYS, SerpApiError, fetch_calendar
 from supabase_client import (
     DEFAULT_SETTINGS,
     DEFAULT_SYSTEM_CONFIG,
@@ -39,7 +39,7 @@ from supabase_client import (
     set_json_state,
 )
 from telegram_notifier import build_serpapi_failure_message, send_message
-from weekends import date_candidates, future_date_candidates, get_active_legs, pending_legs, resolve_buying_cutoff
+from weekends import BSB, date_candidates, future_date_candidates, get_active_legs, pending_legs, resolve_buying_cutoff
 
 SERPAPI_MONTHLY_LIMIT = 248  # teto rígido, por mês de Brasília: 31 dias x 8
 SWEEPS_PER_DAY = 2
@@ -129,7 +129,8 @@ def run_sweep(system_config: dict) -> dict:
         state["queries"] += 1
         set_json_state(SERPAPI_STATE_KEY, state)
         try:
-            prices = fetch_calendar(query["origin"], query["destination"], query["from"], query["to"], api_key)
+            prices = fetch_calendar(query["origin"], query["destination"], query["from"], query["to"], api_key,
+                                    outbound_times=DEPART_FROM_15H if query["destination"] == BSB else None)
         except SerpApiError as error:
             print(f"[serpapi] {label}: {error.reason} ({error.detail or 'sem detalhe'})")
             problems.append(error.reason)
@@ -165,7 +166,7 @@ FRESH_HOURS = 24  # mesmo prazo do site (docs/js/leg-price.js)
 
 
 def load_direct_grid(legs: list[dict]) -> list[dict]:
-    """Preços da SerpApi de menos de 24h, domingo e segunda das voltas incluídos."""
+    """Preços da SerpApi de menos de 24h: ida desde as 15h, volta de domingo."""
     since = datetime.now(timezone.utc) - timedelta(hours=FRESH_HOURS)
     dates = [d for leg in legs for _, d in date_candidates(leg)]
     return get_weekend_radar_grid_for_dates(dates, since.isoformat(), SOURCE_SERPAPI)
@@ -185,8 +186,7 @@ def latest_sweep_only(grid: list[dict]) -> list[dict]:
 
 
 def cheapest_direct(leg: dict, grid_by_key: dict, today: str) -> dict | None:
-    """O mais barato da perna entre GIG e SDU e, na volta, entre domingo e
-    segunda. Empate: domingo e GIG primeiro."""
+    """O mais barato da perna entre GIG e SDU. Empate: GIG primeiro."""
     options = []
     for _, day in future_date_candidates(leg, today):
         priced = _priced_leg_with_swept_at(leg, grid_by_key, day)

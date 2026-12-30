@@ -132,12 +132,10 @@ class LegTravelDateTest(unittest.TestCase):
     def test_outbound_uses_outbound_date(self):
         self.assertEqual(live_check.leg_travel_date(OUTBOUND_LEG), OUTBOUND_LEG["outbound_date"])
 
-    def test_return_defaults_to_sunday_when_no_variant_known(self):
-        self.assertEqual(live_check.leg_travel_date(RETURN_LEG), RETURN_LEG["return_sunday"])
-
-    def test_return_uses_known_variant(self):
-        leg = {**RETURN_LEG, "current_variant": "monday"}
-        self.assertEqual(live_check.leg_travel_date(leg), RETURN_LEG["return_monday"])
+    def test_return_is_always_sunday(self):
+        for variant in (None, "sunday", "monday"):  # 'monday' pode ter ficado gravado de antes
+            leg = {**RETURN_LEG, "current_variant": variant}
+            self.assertEqual(live_check.leg_travel_date(leg), RETURN_LEG["return_sunday"])
 
 
 class FrozenUtcRollover(datetime):
@@ -169,8 +167,7 @@ class PastLegBatchCutTest(unittest.TestCase):
         today = {**OUTBOUND_LEG, "id": "hoje", "outbound_date": days_from_today(0)}
         self.assertEqual(self.ids([today]), ["hoje"])
 
-    def test_return_with_past_sunday_is_out_even_if_monday_is_today(self):
-        # Sem variante conhecida a volta consulta o domingo — que já passou.
+    def test_return_with_past_sunday_is_out(self):
         ret = {**RETURN_LEG, "id": "volta", "return_sunday": days_from_today(-1),
                "return_monday": days_from_today(0)}
         self.assertEqual(self.ids([ret]), [])

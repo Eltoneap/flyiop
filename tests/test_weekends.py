@@ -77,8 +77,8 @@ def leg_with_users(leg: dict, ceilings: dict) -> dict:
     return {**leg, "ceilings_by_user": ceilings, "queue_ceiling": min(known) if known else None}
 
 
-def entry(price: float, departure_date: str, transfers=0) -> dict:
-    return {"price": price, "departure_at": f"{departure_date}T07:00:00Z", "transfers": transfers}
+def entry(price: float, departure_date: str, transfers=0, time="19:00:00-03:00") -> dict:
+    return {"price": price, "departure_at": f"{departure_date}T{time}", "transfers": transfers}
 
 
 class ResolveBuyingCutoffTest(unittest.TestCase):
@@ -115,41 +115,55 @@ class RelevantMonthsAndCandidatesTest(unittest.TestCase):
 
     def test_return_spanning_month_boundary(self):
         leg = {**RETURN_LEG, "outbound_date": "2026-07-30", "return_sunday": "2026-08-01", "return_monday": "2026-08-02"}
-        self.assertEqual(weekends.relevant_months(leg), ["2026-08"])  # as duas datas caem em agosto
+        self.assertEqual(weekends.relevant_months(leg), ["2026-08"])
 
-    def test_return_spanning_two_different_months(self):
+    def test_monday_in_the_next_month_is_not_fetched(self):
         leg = {**RETURN_LEG, "return_sunday": "2026-08-30", "return_monday": "2026-09-01"}
-        self.assertEqual(weekends.relevant_months(leg), ["2026-08", "2026-09"])
+        self.assertEqual(weekends.relevant_months(leg), ["2026-08"])
 
     def test_outbound_candidates_have_no_variant(self):
         self.assertEqual(weekends.date_candidates(OUTBOUND_LEG), [(None, "2026-09-04")])
 
-    def test_return_candidates_are_sunday_and_monday(self):
-        self.assertEqual(
-            weekends.date_candidates(RETURN_LEG),
-            [("sunday", "2026-09-06"), ("monday", "2026-09-07")],
-        )
+    def test_return_candidate_is_only_sunday(self):
+        self.assertEqual(weekends.date_candidates(RETURN_LEG), [("sunday", "2026-09-06")])
 
 
 class MatchLegEntriesTest(unittest.TestCase):
     def test_exact_match_found(self):
-        result = weekends.match_leg_entries([entry(300.0, "2026-09-04")], "2026-09-04")
+        result = weekends.match_leg_entries([entry(300.0, "2026-09-04")], "2026-09-04", "outbound")
         self.assertEqual(result["price"], 300.0)
 
     def test_one_day_off_is_not_a_match(self):
-        result = weekends.match_leg_entries([entry(300.0, "2026-09-05")], "2026-09-04")
+        result = weekends.match_leg_entries([entry(300.0, "2026-09-05")], "2026-09-04", "outbound")
         self.assertIsNone(result)
 
     def test_picks_cheapest_among_multiple_matches(self):
         entries = [entry(450.0, "2026-09-04"), entry(300.0, "2026-09-04")]
-        result = weekends.match_leg_entries(entries, "2026-09-04")
+        result = weekends.match_leg_entries(entries, "2026-09-04", "outbound")
         self.assertEqual(result["price"], 300.0)
 
     def test_nonstop_is_preferred_and_stops_only_fill_the_gap(self):
         entries = [entry(200.0, "2026-09-04", transfers=1), entry(300.0, "2026-09-04"),
                    entry(100.0, "2026-09-04", transfers=None)]
-        self.assertEqual(weekends.match_leg_entries(entries, "2026-09-04")["price"], 300.0)
-        self.assertEqual(weekends.match_leg_entries(entries[:1], "2026-09-04")["price"], 200.0)
+        self.assertEqual(weekends.match_leg_entries(entries, "2026-09-04", "outbound")["price"], 300.0)
+        self.assertEqual(weekends.match_leg_entries(entries[:1], "2026-09-04", "outbound")["price"], 200.0)
+
+    def test_way_out_prefers_a_flight_from_15h_and_the_return_does_not_care(self):
+        morning = entry(200.0, "2026-09-04", time="08:30:00-03:00")
+        entries = [morning, entry(300.0, "2026-09-04", time="15:00:00-03:00"),
+                   entry(250.0, "2026-09-04", time="14:59:00-03:00"), entry(100.0, "2026-09-04", transfers=1)]
+        self.assertEqual(weekends.match_leg_entries(entries, "2026-09-04", "outbound")["price"], 300.0)
+        self.assertEqual(weekends.match_leg_entries(entries, "2026-09-04", "return")["price"], 200.0)
+        self.assertEqual(weekends.match_leg_entries([morning], "2026-09-04", "outbound")["price"], 200.0)
+
+    def test_only_a_brasilia_hour_is_a_known_hour(self):
+        cases = {"2026-09-04T19:00:00-03:00": "2026-09-04T19:00:00", "2026-09-04T19:00:00Z": None,
+                 "2026-09-04T19:00:00+03:00": None, "2026-09-04T19:00:00": None, "2026-09-04": None, "": None, None: None}
+        for raw, expected in cases.items():
+            with self.subTest(raw):
+                self.assertEqual(weekends.departure_time({"departure_at": raw}), expected)
+        self.assertFalse(weekends.is_catchable("outbound", None))
+        self.assertTrue(weekends.is_catchable("return", None))
 
 
 def state_rows(*leg_ids, user_id="user-a", ceiling=250, status="monitoring") -> list[dict]:
@@ -219,12 +233,12 @@ class GetActiveLegsTest(unittest.TestCase):
             legs = weekends.get_active_legs()
         self.assertEqual([leg["id"] for leg in legs], ["leg-out-1"])
 
-    def test_return_expires_d_plus_1_after_return_monday(self):
+    def test_return_expires_d_plus_1_after_sunday(self):
         weekend_row = {
             "id": "wknd-1",
-            "outbound_date": days_from_today(-5),
-            "return_sunday": days_from_today(-3),
-            "return_monday": days_from_today(-2),
+            "outbound_date": days_from_today(-4),
+            "return_sunday": days_from_today(-2),
+            "return_monday": days_from_today(-1),
         }
         ret = {"id": "leg-ret-1", "weekend_id": "wknd-1", "direction": "return"}
         with patch("weekends.get_monitoring_weekends", return_value=[weekend_row]), \
@@ -391,18 +405,18 @@ class ProcessWeekendLegTest(unittest.TestCase):
         self.assertEqual(report["price"], 280.0)
         self.assertEqual(report["airport"], "SDU")
         self.assertIsNone(report["variant"])
-        mock_insert.assert_called_once_with("leg-out-1", 280.0, "SDU", None, "cache", 0, None, None)
+        mock_insert.assert_called_once_with("leg-out-1", 280.0, "SDU", None, "cache", 0, None, "2026-09-04T19:00:00")
         mock_run_log.assert_called_once_with("leg-out-1", "ok", price=280.0, source="cache")
 
-    def test_return_cheapest_variant_and_airport_wins(self):
+    def test_return_cheapest_airport_wins_and_monday_is_ignored(self):
         month_cache = {
-            ("2026-09", "GIG", "return"): [entry(200.0, "2026-09-06"), entry(500.0, "2026-09-07")],
-            ("2026-09", "SDU", "return"): [entry(180.0, "2026-09-07")],
+            ("2026-09", "GIG", "return"): [entry(200.0, "2026-09-06"), entry(90.0, "2026-09-07")],
+            ("2026-09", "SDU", "return"): [entry(180.0, "2026-09-06")],
         }
         report, _, _, _ = self.run_process(month_cache, leg=RETURN_LEG)
         self.assertEqual(report["price"], 180.0)
         self.assertEqual(report["airport"], "SDU")
-        self.assertEqual(report["variant"], "monday")
+        self.assertEqual((report["variant"], report["date"]), ("sunday", "2026-09-06"))
 
     def test_no_match_in_any_key_is_no_data(self):
         month_cache = {
@@ -905,7 +919,7 @@ class PastLegCacheCutTest(unittest.TestCase):
     a hoje (BRT). A perna de ontem segue na lista ativa (margem D+1), mas não
     vira consulta de mês, nem avaliação, nem run_log. A de hoje continua."""
 
-    TODAY = "2026-09-05"  # sábado: a sexta 04/09 é ontem; domingo/segunda vêm depois
+    TODAY = "2026-09-05"  # sábado: a sexta 04/09 é ontem; o domingo vem depois
 
     def run_all(self, legs, fetch_return):
         with patch("weekends.current_brt_date", return_value=self.TODAY), \
@@ -937,27 +951,12 @@ class PastLegCacheCutTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in reports], ["ok"])
         mock_insert.assert_called_once()
 
-    def test_return_only_matches_dates_from_today_on(self):
-        # Hoje = segunda 07/09: o domingo 06/09 (mais barato) já passou e não
-        # pode casar; só a segunda é avaliada.
+    def test_return_after_sunday_is_not_fetched_even_with_a_monday_flight(self):
         with patch.object(self, "TODAY", "2026-09-07"):
-            reports, _, mock_insert, _ = self.run_all(
-                [RETURN_LEG], [entry(100.0, "2026-09-06"), entry(250.0, "2026-09-07")]
-            )
-        self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0]["status"], "ok")
-        self.assertEqual(reports[0]["price"], 250.0)
-        self.assertEqual(reports[0]["variant"], "monday")
-
-    def test_month_of_only_past_candidate_is_not_fetched(self):
-        # Volta na virada do mês: domingo 31/01 (passado) e segunda 01/02.
-        # Só o mês de fevereiro é consultado.
-        leg = {**RETURN_LEG, "outbound_date": "2027-01-29",
-               "return_sunday": "2027-01-31", "return_monday": "2027-02-01"}
-        with patch.object(self, "TODAY", "2027-02-01"):
-            _, mock_fetch, _, _ = self.run_all([leg], [entry(250.0, "2027-02-01")])
-        months = {c.args[0] for c in mock_fetch.call_args_list}
-        self.assertEqual(months, {"2027-02"})
+            reports, mock_fetch, mock_insert, _ = self.run_all([RETURN_LEG], [entry(250.0, "2026-09-07")])
+        self.assertEqual(reports, [])
+        mock_fetch.assert_not_called()
+        mock_insert.assert_not_called()
 
 
 class ActiveLegsBrtDateTest(unittest.TestCase):

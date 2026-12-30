@@ -9,6 +9,8 @@
 > radar ou o lote de outro jeito, vale o `PLANO-ATIVO.md`. Fase 2 (avisos
 > da janela de compra) implementada e com SQL rodado, primeiro run ainda
 > não verificado; primeiro aviso esperado em 23/01/2027.
+> **Ida a partir das 15h e volta só no domingo (30/12/2026): implementado,
+> SQL rodado, primeiro run ainda não verificado.** Detalhe no fim do `PLANO-ATIVO.md`.
 > **SerpApi como fonte principal: confirmada em produção em 30/12/2026** (36 de
 > 36 pernas com preço, alerta recebido). O `fli` da Fase 1 vira reserva manual
 > (`price_source`). Detalhe no `PLANO-ATIVO.md`, "Nova fonte principal: SerpApi".

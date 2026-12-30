@@ -54,7 +54,7 @@ def weekend_legs(first_friday: date, last_friday: date) -> list[dict]:
 
 
 JULY_ON = weekend_legs(date(2027, 7, 2), date(2027, 11, 26))
-OUT, BACK = JULY_ON[0], JULY_ON[1]  # ida sexta 02/07; volta 04/07 (dom) ou 05/07 (seg)
+OUT, BACK = JULY_ON[0], JULY_ON[1]  # ida sexta 02/07; volta domingo 04/07
 
 
 class FakeClock(datetime):
@@ -116,6 +116,24 @@ class ClientTest(unittest.TestCase):
             "currency": "BRL", "gl": "br", "hl": "pt-br", "adults": "1", "travel_class": "1",
             "api_key": FAKE_KEY,
         }])
+
+    def test_departure_hours_are_sent_and_must_come_back_equal(self):
+        def answer(echo):
+            return response({"search_parameters": echo, "prices": [{"outbound_date": "2027-07-02", "price": 290}]})
+
+        def ask(echo):
+            network = FakeNetwork(answer(echo))
+            with network.patched():
+                prices = serpapi_client.fetch_calendar("GIG", "BSB", date(2027, 7, 2), date(2027, 7, 5), FAKE_KEY,
+                                                       outbound_times="15,23")
+            return prices, network.queries[0]["outbound_times"]
+
+        self.assertEqual(ask({"outbound_times": "15,23"}), ({"2027-07-02": 290.0}, "15,23"))
+        self.assertEqual(ask({})[0], {"2027-07-02": 290.0})
+        for other in ("0,23", "15,22", "", None):
+            with self.subTest(other), self.assertRaises(serpapi_client.SerpApiError) as caught:
+                ask({"outbound_times": other})
+            self.assertEqual(caught.exception.detail, "outbound_times")
 
     def test_bad_items_are_ignored(self):
         prices, _ = fetch(response({"prices": [
@@ -203,6 +221,14 @@ class SweepTest(SweepCase):
         self.assertEqual({(q["date_range_start"], q["date_range_end"]) for q in queries},
                          {("2027-07-02", "2027-10-29"), ("2027-07-04", "2027-10-31")})
 
+    def test_only_the_way_out_asks_for_departures_from_15h(self):
+        queries = self.sweep()
+        self.assertEqual([(q["departure_id"], q["arrival_id"], q.get("outbound_times")) for q in queries],
+                         [("GIG", "BSB", "15,23"), ("SDU", "BSB", "15,23"), ("BSB", "GIG", None), ("BSB", "SDU", None)])
+        # Da primeira à última volta de domingo: a segunda não estica a consulta.
+        self.assertEqual(queries[2]["date_range_start"], "2027-07-04")
+        self.assertEqual(date.fromisoformat(queries[2]["date_range_end"]).weekday(), 6)
+
     def test_range_never_passes_200_days(self):
         legs = weekend_legs(date(2027, 2, 5), date(2027, 10, 29))
         for query in self.sweep(legs=legs):
@@ -217,8 +243,7 @@ class SweepTest(SweepCase):
     def test_grid_gets_every_day_and_history_only_pending_dates(self):
         self.sweep()
         self.assertEqual(len(self.grid), 4 * 120)
-        pending = {leg["outbound_date"] for leg in JULY_ON} | {leg["return_sunday"] for leg in JULY_ON} \
-            | {leg["return_monday"] for leg in JULY_ON}
+        pending = {leg["outbound_date"] for leg in JULY_ON} | {leg["return_sunday"] for leg in JULY_ON}
         self.assertTrue(self.readings)
         self.assertLessEqual({r["flight_date"] for r in self.readings}, pending)
         self.assertEqual({(r["source"], r["swept_at"], r["currency"]) for r in self.grid + self.readings},
@@ -401,12 +426,20 @@ class DirectAlertTest(unittest.TestCase):
              patch("serpapi_check.get_weekend_leg_price_history", return_value=[{"price": p} for p in history]):
             return serpapi_check.direct_alert_items(legs, grid, CONFIG, settings or {})
 
-    def test_return_uses_the_cheapest_of_sunday_and_monday(self):
-        grid = [grid_row("BSB", "GIG", "2027-07-04", 280), grid_row("BSB", "SDU", "2027-07-05", 240)]
-        item, = self.items([BACK], grid)
-        self.assertEqual((item["date"], item["airport"], item["price"]), ("2027-07-05", "SDU", 240))
-        item, = self.items([BACK], [grid[0]])
-        self.assertEqual(item["date"], "2027-07-04")
+    def test_return_is_only_sunday(self):
+        monday = grid_row("BSB", "SDU", "2027-07-05", 240)  # a grade guarda todos os dias
+        item, = self.items([BACK], [grid_row("BSB", "GIG", "2027-07-04", 280), monday])
+        self.assertEqual((item["date"], item["airport"], item["price"]), ("2027-07-04", "GIG", 280))
+        self.assertEqual(self.items([BACK], [monday]), [])
+
+    def test_only_the_way_out_says_from_15h(self):
+        texts = []
+        for one, row in ((OUT, grid_row("GIG", "BSB", "2027-07-02", 240)), (BACK, grid_row("BSB", "GIG", "2027-07-04", 240))):
+            item, = self.items([one], [row])
+            item["users"][0]["who"] = "Elton"
+            texts += telegram_notifier.build_direct_alert_messages([item])
+        self.assertIn("Ida saindo a partir das 15h", texts[0])
+        self.assertNotIn("15h", texts[1])
 
     def test_equal_to_ceiling_alerts_and_above_does_not(self):
         self.assertEqual(len(self.items([OUT], [grid_row("GIG", "BSB", "2027-07-02", 300)])), 1)
@@ -444,12 +477,12 @@ class DirectAlertTest(unittest.TestCase):
 
     def test_message_has_everything(self):
         now = datetime.now(timezone.utc)
-        item, = self.items([BACK], [grid_row("BSB", "SDU", "2027-07-05", 240, seen=now)])
+        item, = self.items([BACK], [grid_row("BSB", "SDU", "2027-07-04", 240, seen=now)])
         item["users"][0]["who"] = "Elton"
         message, = telegram_notifier.build_direct_alert_messages([item])
         time_brt = (now - timedelta(hours=3)).strftime("%H:%M")
         for expected in (f"Voo direto, visto às {time_brt}. Confira no site antes de comprar",
-                         "Volta segunda 05/07/2027", "SDU", "R$ 240,00", "teto R$ 300", "antes da janela de compra (160 a 60", "google.com/travel/flights"):
+                         "Volta domingo 04/07/2027", "SDU", "R$ 240,00", "teto R$ 300", "antes da janela de compra (160 a 60", "google.com/travel/flights"):
             self.assertIn(expected, message)
 
     def test_message_from_yesterday_says_the_day(self):
@@ -459,11 +492,11 @@ class DirectAlertTest(unittest.TestCase):
         self.assertIn((seen - timedelta(hours=3)).strftime("visto às %H:%M de %d/%m"),
                       telegram_notifier.build_direct_alert_messages([item])[0])
 
-    def test_grid_is_read_by_source_with_both_return_days(self):
+    def test_grid_is_read_by_source_only_for_sunday(self):
         with patch("serpapi_check.get_weekend_radar_grid_for_dates", return_value=[]) as mock_get:
             serpapi_check.load_direct_grid([BACK])
         dates, since, source = mock_get.call_args.args
-        self.assertEqual((dates, source), (["2027-07-04", "2027-07-05"], "serpapi"))
+        self.assertEqual((dates, source), (["2027-07-04"], "serpapi"))
         age = datetime.now(timezone.utc) - datetime.fromisoformat(since)
         self.assertAlmostEqual(age.total_seconds(), 24 * 3600, delta=5)
 
@@ -504,8 +537,8 @@ class MainFlowTest(unittest.TestCase):
 
     def run_main(self, cache_reports=(), grid_error=None, real_fresh=False):
         now = datetime.now(timezone.utc)
-        grid = [grid_row("GIG", "BSB", "2027-07-02", 250, seen=now), grid_row("BSB", "GIG", "2027-07-05", 240, seen=now),
-                grid_row("BSB", "GIG", "2027-07-04", 400, seen=now)]
+        grid = [grid_row("GIG", "BSB", "2027-07-02", 250, seen=now), grid_row("BSB", "GIG", "2027-07-05", 100, seen=now),
+                grid_row("BSB", "GIG", "2027-07-04", 240, seen=now)]
         with patch("main.get_routes", return_value=[]), \
              patch("main.get_all_settings", return_value=[{"user_id": "user-a", "display_name": "Elton"}]), \
              patch("main.get_system_config", return_value=dict(CONFIG)), \
@@ -535,21 +568,21 @@ class MainFlowTest(unittest.TestCase):
         for unused in (self.budget, self.fli_grid, self.confirm, self.batch):
             unused.assert_not_called()
         self.send.assert_called_once()  # as duas pernas numa mensagem só
-        self.assertIn("Volta segunda 05/07/2027", self.send.call_args.args[0])
+        self.assertIn("Volta domingo 04/07/2027", self.send.call_args.args[0])
         self.assertEqual([(c.args[0], c.kwargs["source"], c.kwargs["is_ceiling_alert"]) for c in self.log.call_args_list],
                          [(OUT["id"], "serpapi", True), (BACK["id"], "serpapi", True)])
 
     def test_screen_price_matches_the_day_the_site_shows(self):
         self.run_main()
         prices = {c.args[0]: c.kwargs["radar_price"] for c in self.update.call_args_list}
-        self.assertEqual(prices, {OUT["id"]: 250.0, BACK["id"]: 400.0})  # o site mostra domingo
+        self.assertEqual(prices, {OUT["id"]: 250.0, BACK["id"]: 240.0})
         for call in self.update.call_args_list:
             self.assertEqual(set(call.kwargs), {"radar_price", "radar_price_at", "radar_airport"})
 
-    def travelpayouts(self, fresh=(), transfers=0, fresh_error=None):
+    def travelpayouts(self, fresh=(), transfers=0, fresh_error=None, departure="2027-07-02T15:00:00"):
         """Só a Travelpayouts tem alerta; `fresh` é a grade da SerpApi de 24h."""
         report = {"leg": OUT, "status": "ok", "source": "cache", "should_alert": True, "price": 260.0,
-                  "transfers": transfers, "degraded_alert": None, "direction": "outbound",
+                  "transfers": transfers, "departure_time": departure, "degraded_alert": None, "direction": "outbound",
                   "outbound_date": OUT["outbound_date"], "date": OUT["outbound_date"], "airport": "GIG",
                   "per_user": [{"user_id": "user-a", "should_alert": True, "ceiling": 300.0, "reason": "",
                                 "is_ceiling_hit": True, "is_opportunity_hit": False}]}
@@ -567,6 +600,16 @@ class MainFlowTest(unittest.TestCase):
                 self.travelpayouts(transfers=transfers)
                 self.send.assert_not_called()
                 self.log.assert_not_called()
+
+    def test_travelpayouts_way_out_alerts_only_from_15h(self):
+        for departure, sent in (("2027-07-02T15:00:00", 1), ("2027-07-02T23:50:00", 1), ("2027-07-02T14:59:00", 0),
+                                ("2027-07-02T00:10:00", 0), (None, 0)):
+            with self.subTest(departure):
+                self.travelpayouts(departure=departure)
+                self.assertEqual(self.send.call_count, sent)
+                self.assertEqual(self.log.call_count, sent)
+        self.assertTrue(main.travelpayouts_may_alert(
+            {"source": "cache", "transfers": 0, "leg": BACK, "departure_time": None}, set()))
 
     def test_travelpayouts_never_passes_a_serpapi_price_under_24h(self):
         # Mesmo com a SerpApi acima do teto: o preço dela é o que vale.
@@ -691,7 +734,7 @@ class QuietNightTest(SweepCase):
 
     def test_travelpayouts_alert_is_not_silenced(self):
         report = {"leg": OUT, "status": "ok", "source": "cache", "should_alert": True, "price": 260.0,
-                  "transfers": 0, "degraded_alert": None, "direction": "outbound",
+                  "transfers": 0, "departure_time": "2027-07-02T19:00:00", "degraded_alert": None, "direction": "outbound",
                   "outbound_date": OUT["outbound_date"], "date": OUT["outbound_date"], "airport": "GIG",
                   "per_user": [{"user_id": "user-a", "should_alert": True, "ceiling": 300.0, "reason": "",
                                 "is_ceiling_hit": True, "is_opportunity_hit": False}]}
