@@ -2331,7 +2331,7 @@ success` e o painel do Healthchecks mostra o check "up".
 
 ---
 
-## Teste da página pública do Google Flights (30/12/2026) — escrito e testado com respostas simuladas; NÃO executado
+## Teste da página pública do Google Flights (30/12/2026) — EXECUTADO em 30/12/2026: a página pública NÃO trouxe preço
 
 **Autorização do Elton (30/12/2026):** testar a página pública do Google
 Flights como fonte, com **no máximo 10 consultas no total, contando as novas
@@ -2381,7 +2381,30 @@ data, até 10 em paralelo (uma volta do radar: de 24 para ~1.200 consultas).
 **Nunca trocar com o radar ligado.** Cada busca pode fazer até 9 acessos, e o
 `except Exception` de `check_live_price` esconderia bloqueio como "sem preço".
 
-**Falta:** Elton dispara em Actions; ler o log.
+**Resultado (run `52759141986`, 30/12/2026, 10h24 de Brasília; 3 consultas
+usadas de 10):**
+
+- **A, busca por data** (`GetShoppingResults`): HTTP 200, erro 13, sem dados.
+  Causa confirmada para esta consulta: é recusa do Google, não falta de voo.
+- **A, calendário** (`GetCalendarGraph`, o do radar): HTTP 200, sem erro, com
+  dados. A recusa do calendário é intermitente. O teste não registrou quantos
+  preços vieram.
+- **B, página pública:** parou na 1ª das 6 datas (`leitura_falhou`). HTTP 200,
+  1,8 MB, título genérico do Google Voos, sem lista de voos no lugar esperado.
+  Não houve "Verifying...", CAPTCHA nem redirecionamento (a marca `captcha` do
+  log é só a palavra citada no código da página). O log guardou o tipo do erro,
+  não a mensagem completa.
+- **Não é só conosco:** o teste diário do próprio `fli`, também no GitHub
+  Actions e já com a v0.11.1, falha todo dia desde 16/12/2026 com o mesmo tipo
+  de erro ("no flights array", punitarani/fli#291, aberto). Em 30/12, 13 casos
+  falharam (os mesmos 13 na repetição) e 11 passaram: a falha é parcial, sem
+  padrão identificado. Não dá para saber se atinge todos ou só o GitHub.
+
+**Conclusão:** não trocar de versão agora: a página pública não está confiável
+a partir do GitHub Actions. Uma página nossa não prova que falharia sempre.
+Este desfecho não estava na tabela "Como ler".
+
+**Falta:** Elton decidir o próximo passo.
 
 ---
 
