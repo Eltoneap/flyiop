@@ -2,10 +2,10 @@ name: Monitor diário de passagens
 
 on:
   schedule:
-    # 6x/dia (30/12/2026): rodadas pequenas do radar, que continuam de onde a
-    # anterior parou. O total de consultas não depende disto: é limitado por
-    # dia em system_config (48 do radar + 24 ao vivo). Atraso ou disparo
-    # pulado só desloca a rodada. O minuto 23 foge do pico da hora cheia.
+    # 6x/dia (30/12/2026). O total de consultas não depende disto: a SerpApi
+    # faz no máximo 2 varreduras por dia, depois das 6h de Brasília e com 10h
+    # entre elas (alvo: 7h23 e 19h23), e as outras rodadas servem de reserva para atraso ou disparo pulado do GitHub. O
+    # minuto 23 foge do pico da hora cheia.
     - cron: "23 2,6,10,14,18,22 * * *"   # 23:23, 03:23, 07:23, 11:23, 15:23, 19:23 BRT
   workflow_dispatch:
 
@@ -38,6 +38,19 @@ jobs:
         id: deps
         run: pip install -r requirements.txt
 
+      # Fonte principal desde 30/12/2026: consulta a SerpApi e grava a grade.
+      # Não envia alerta de preço. A chave existe SÓ neste passo e nunca é
+      # impressa (repositório público).
+      - name: Preços de voo direto (SerpApi)
+        run: python src/serpapi_check.py
+        env:
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+
+      # RESERVA: só consulta o Google com system_config.price_source = 'fli'.
       # Radar de calendário (grade via SearchDates, sql/radar_calendario.sql)
       # — nível RADAR, só descobre e grava preço em weekend_radar_grid, nunca
       # decide alerta. Kill-switch próprio (system_config.radar_enabled,

@@ -47,6 +47,7 @@ TODAY = "2026-07-30"
 # O comportamento de degradação em si tem teste dedicado, mais abaixo
 # (BuyingCutoffFallbackTest).
 SYSTEM_CONFIG = {
+    "price_source": "fli",  # reserva ligada à mão: é o que estes testes cobrem
     "suspicious_below_avg_pct": 50, "fast_flights_enabled": True,
     "fast_flights_daily_batch_size": 20, "weekend_buying_cutoff_date": "2026-01-01",
 }
@@ -518,6 +519,8 @@ class BuyingCutoffFallbackTest(unittest.TestCase):
         with patch("main.get_routes", return_value=[]), \
              patch("main.get_all_settings", return_value=[{"user_id": "user-a", "notification_mode": "alert_only"}]), \
              patch("main.get_system_config", return_value=system_config), \
+             patch("main.get_active_legs", return_value=[]), \
+             patch("main.load_direct_grid", return_value=[]), \
              patch("main.process_all_weekend_legs", return_value=[]), \
              patch("main.run_daily_batch", return_value=([], False)), \
              patch("main.LEG_LOAD_DIAGNOSTICS", diag), \

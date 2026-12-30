@@ -29,6 +29,9 @@ cair a zero em blocos seguidos), o radar recua e avisa — nunca contorna.
 
 Desde 30/12/2026 consulta só blocos com perna pendente de compra, em rodadas
 pequenas que continuam de onde a anterior parou (`run_sweep`).
+
+RESERVA desde 30/12/2026: a fonte principal é a SerpApi (`serpapi_check.py`).
+Este radar só roda com `system_config.price_source = 'fli'`, trocado à mão.
 """
 import sys
 import time
@@ -44,7 +47,9 @@ from scrape_schedule import current_brt_date
 from supabase_client import (
     DEFAULT_SYSTEM_CONFIG,
     RADAR_ROUND_STATE_KEY,
+    SOURCE_FLI,
     config_int,
+    fli_is_on,
     get_json_state,
     get_recent_radar_confirmations,
     get_system_config,
@@ -135,6 +140,7 @@ def _grid_rows(origin: str, destination: str, results: list | None, swept_at: st
         rows.append({
             "origin": origin, "destination": destination, "flight_date": flight_date,
             "price": float(entry.price), "currency": entry.currency or "BRL", "swept_at": swept_at,
+            "source": SOURCE_FLI,
         })
     return rows
 
@@ -167,20 +173,21 @@ def _plan_round(legs: list[dict], attempts: dict, now: datetime, limit: int) -> 
     return blocks[:limit], total
 
 
-def _record_block(block: dict, results: list, swept_at: str) -> int:
-    """Grava a grade e o histórico das datas pendentes. As duas gravações são
-    independentes: falhar uma não perde a outra nem os próximos blocos."""
-    rows = _grid_rows(block["origin"], block["destination"], results, swept_at)
-    readings = [r for r in rows if r["flight_date"] in block["dates"]]
-    written = 0
+def save_prices(rows: list[dict], pending_dates: list[str]) -> tuple[int, list[str]]:
+    """Grava a grade e o histórico das datas pendentes: (linhas gravadas, o que
+    falhou). As duas gravações são independentes: falhar uma não perde a outra
+    nem as próximas."""
+    readings = [r for r in rows if r["flight_date"] in pending_dates]
+    written, failed = 0, []
     for name, save, data in (("grade", upsert_weekend_radar_grid, rows),
                              ("histórico", insert_weekend_radar_readings, readings)):
         try:
             save(data)
             written = max(written, len(data))
         except Exception:
+            failed.append(name)
             print(f"[radar] FALHA ao gravar bloco ({name}):\n{traceback.format_exc()}")
-    return written
+    return written, failed
 
 
 def run_sweep(system_config: dict) -> dict:
@@ -195,6 +202,9 @@ def run_sweep(system_config: dict) -> dict:
     RADAR_MAX_CONSECUTIVE_EMPTY blocos vazios seguidos param a rodada, com
     aviso no Telegram no máximo 1x por dia. Todo bloco com alguma data é
     gravado, mesmo incompleto; vazio nunca apaga preço bom."""
+    if not fli_is_on(system_config):
+        print("[radar] fli em reserva (price_source) — varredura não roda")
+        return {"ran": False, "reason": "fli_off"}
     if not system_config.get("radar_enabled", False):
         print("[radar] kill-switch desligado (radar_enabled=false) — varredura não roda hoje")
         return {"ran": False, "reason": "kill_switch_off"}
@@ -243,7 +253,8 @@ def run_sweep(system_config: dict) -> dict:
               f"{len(results)} datas com preço")
         if results:
             consecutive_empty = 0
-            rows_written += _record_block(block, results, swept_at)
+            rows = _grid_rows(block["origin"], block["destination"], results, swept_at)
+            rows_written += save_prices(rows, block["dates"])[0]
             continue
         consecutive_empty += 1
         if consecutive_empty >= RADAR_MAX_CONSECUTIVE_EMPTY:
@@ -402,7 +413,7 @@ def load_radar_grid_for_legs(legs: list[dict]) -> tuple[date, list[dict]]:
     today = date.fromisoformat(current_brt_date())
     dates = [leg_travel_date(leg) for leg in legs]
     since_iso = (datetime.now(timezone.utc) - timedelta(hours=RADAR_GRID_MAX_AGE_HOURS)).isoformat()
-    grid = get_weekend_radar_grid_for_dates(dates, since_iso)
+    grid = get_weekend_radar_grid_for_dates(dates, since_iso, SOURCE_FLI)
     return today, grid
 
 

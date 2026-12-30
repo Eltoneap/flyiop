@@ -14,7 +14,9 @@ from rules import (
 from supabase_client import (
     DEFAULT_SETTINGS,
     DEFAULT_SYSTEM_CONFIG,
+    SOURCE_SERPAPI,
     config_int,
+    fli_is_on,
     get_all_settings,
     get_last_alert,
     get_price_history,
@@ -35,6 +37,7 @@ from supabase_client import (
 from telegram_notifier import (
     build_alert_message,
     build_buying_cutoff_fallback_message,
+    build_direct_alert_messages,
     build_no_effective_ceiling_message,
     build_route_block,
     build_stage_change_message,
@@ -69,6 +72,7 @@ from scrape_schedule import (
     record_primary_run,
     should_run_live_batch,
 )
+from serpapi_check import direct_alert_items, load_direct_grid
 from travelpayouts_client import get_prices_for_dates
 from weekends import (
     LEG_LOAD_DIAGNOSTICS,
@@ -428,6 +432,51 @@ def send_unconfirmed_alerts(candidates: list[dict], system_config: dict,
     return failed
 
 
+def write_radar_prices(rows: list[dict]) -> None:
+    """Preço de tela (radar_price) de cada perna. Falhar uma não derruba as
+    outras. radar_price_at é o horário da varredura, não "agora" (correção de
+    04/09/2026): preço velho ganharia de um confirmado mais novo na tela."""
+    for row in rows:
+        try:
+            update_weekend_leg(
+                row["leg_id"], radar_price=row["radar_price"],
+                radar_price_at=row["radar_price_at"], radar_airport=row["radar_airport"],
+            )
+        except Exception:
+            print(f"[radar] FALHA ao gravar radar_price da perna {row['leg_id']}:\n{traceback.format_exc()}")
+    print(f"[radar] preço de tela: {len(rows)} perna(s) atualizada(s) com radar_price")
+
+
+def send_direct_alerts(items: list[dict], settings_by_user: dict[str, dict]) -> tuple[set[tuple[str, str]], bool]:
+    """Envia os alertas de voo direto e grava cada um em alert_log. Devolve
+    ({(perna, usuário) avisados}, algo falhou)."""
+    for item in items:
+        for user in item["users"]:
+            user["who"] = user_label(user["user_id"], settings_by_user)
+    for message in build_direct_alert_messages(items):
+        send_message(message)
+
+    alerted = set()
+    failed = False
+    for item in items:
+        for user in item["users"]:
+            alerted.add((item["leg_id"], user["user_id"]))
+            try:
+                insert_weekend_alert_log(
+                    item["leg_id"], item["price"],
+                    f"SerpApi: voo direto em {item['date']} a R$ {item['price']:.2f}, teto R$ {user['ceiling']:.2f}",
+                    is_ceiling_alert=True, is_opportunity_alert=False,
+                    user_id=user["user_id"], source=SOURCE_SERPAPI,
+                )
+            except Exception:
+                failed = True
+                print(
+                    f"[alert_log] FALHA AO GRAVAR voo direto (perna {item['leg_id']}, "
+                    f"usuário {user['user_id']}) — mensagem já enviada:\n{traceback.format_exc()}"
+                )
+    return alerted, failed
+
+
 def main() -> None:
     # Parte 10 (28/07/2026): daily.yml roda até 3x/dia (janelas fixas em
     # cron), mas só a execução primária faz rotas flexíveis + cache
@@ -527,12 +576,31 @@ def main() -> None:
     # Teto diário de consultas ao vivo (30/12/2026): a confirmação do radar e o
     # lote dividem o mesmo saldo. Sem conseguir ler o que já foi gasto hoje,
     # nenhuma consulta sai — limite zero, nunca limite desconhecido.
-    try:
-        live_budget = LiveQueryBudget.load(system_config)
-    except Exception:
-        had_error = True
-        print(f"[main] ERRO ao ler o teto diário — nenhuma consulta ao vivo nesta rodada:\n{traceback.format_exc()}")
-        live_budget = LiveQueryBudget(0, today)
+    fli_on = fli_is_on(system_config)
+    live_budget = LiveQueryBudget(0, today)
+    if fli_on:
+        try:
+            live_budget = LiveQueryBudget.load(system_config)
+        except Exception:
+            had_error = True
+            print(f"[main] ERRO ao ler o teto diário — nenhuma consulta ao vivo nesta rodada:\n{traceback.format_exc()}")
+
+    # SerpApi, fonte principal (30/12/2026): `serpapi_check.py`, passo anterior
+    # do daily.yml, já consultou e gravou a grade. Aqui só se lê: preço de tela
+    # da data que o site mostra, e alerta direto, sem confirmação do `fli`.
+    direct_items: list[dict] = []
+    if system_config.get("price_source") == SOURCE_SERPAPI:
+        try:
+            active_legs = get_active_legs()
+            direct_grid = load_direct_grid(active_legs)
+            write_radar_prices(resolve_radar_leg_prices(active_legs, direct_grid, date.fromisoformat(today)))
+            direct_items = direct_alert_items(
+                pending_legs(active_legs, buying_cutoff), direct_grid, system_config, settings_cache
+            )
+            print(f"[serpapi] {len(direct_items)} perna(s) com alerta de voo direto")
+        except Exception:
+            had_error = True
+            print(f"[serpapi] ERRO na avaliação dos preços:\n{traceback.format_exc()}")
 
     # Radar de calendário — CONFIRMAÇÃO, ANTES do lote (30/12/2026): preço que o
     # radar viu abaixo do teto tem prioridade no saldo do dia. `radar_check.py`
@@ -548,26 +616,12 @@ def main() -> None:
     radar_reports: list[dict] = []
     unconfirmed: list[dict] = []
     confirmation_refused = False
-    if system_config.get("radar_enabled", False):
+    if fli_on and system_config.get("radar_enabled", False):
         try:
             active_legs = get_active_legs()
             radar_today, radar_grid = load_radar_grid_for_legs(active_legs)
             radar_prices = resolve_radar_leg_prices(active_legs, radar_grid, radar_today)
-            for row in radar_prices:
-                try:
-                    # radar_price_at é o swept_at DA LINHA da grade, não "agora"
-                    # (correção de 04/09/2026): a grade pode ter até 24h, e um
-                    # preço velho ganharia de um confirmado mais novo na tela.
-                    update_weekend_leg(
-                        row["leg_id"], radar_price=row["radar_price"],
-                        radar_price_at=row["radar_price_at"], radar_airport=row["radar_airport"],
-                    )
-                except Exception:
-                    print(
-                        f"[radar] FALHA ao gravar radar_price da perna {row['leg_id']}:\n"
-                        f"{traceback.format_exc()}"
-                    )
-            print(f"[radar] preço de tela: {len(radar_prices)} perna(s) atualizada(s) com radar_price")
+            write_radar_prices(radar_prices)
 
             candidates = load_radar_candidates(pending_legs(active_legs, buying_cutoff), radar_today, radar_grid)
             print(f"[radar] confirmação: {len(candidates)} candidata(s) pela grade")
@@ -579,7 +633,9 @@ def main() -> None:
 
     live_reports, blocked = [], False
     is_last_batch_of_day = False
-    if confirmation_refused:
+    if not fli_on:
+        print("[main] fli em reserva (price_source) — nenhuma consulta ao Google")
+    elif confirmation_refused:
         # O lote usa a mesma consulta que o Google acabou de recusar. Não conta
         # como lote feito: uma rodada posterior do dia ainda pode rodá-lo.
         print("[main] confirmação recusada pelo Google — lote ao vivo não roda nesta rodada")
@@ -640,7 +696,7 @@ def main() -> None:
     if any(wr["status"] == "error" for wr in weekend_reports):
         had_error = True
 
-    if not routes and not weekend_reports and not unconfirmed and not had_error:
+    if not routes and not weekend_reports and not unconfirmed and not direct_items and not had_error:
         print("Nenhuma rota nem perna de fim de semana cadastrada.")
         return
 
@@ -711,6 +767,11 @@ def main() -> None:
     # por dia) — independe do notification_mode das rotas flexíveis e de
     # primary_run. Resumo semanal curado só às segundas-feiras, só na
     # execução primária (senão mandaria 3x no mesmo dia).
+    # Voo direto primeiro: quem recebeu este não recebe, na mesma rodada, o
+    # alerta da Travelpayouts para a mesma perna.
+    direct_alerted, direct_failed = send_direct_alerts(direct_items, settings_cache)
+    had_error = had_error or direct_failed
+
     for wr in weekend_reports:
         if wr["status"] != "ok" or not wr["should_alert"]:
             continue
@@ -732,7 +793,7 @@ def main() -> None:
         # uma linha em alert_log por (perna × usuário que disparou) — nenhuma
         # consulta de preço acontece dentro deste laço.
         for u in wr["per_user"]:
-            if not u["should_alert"]:
+            if not u["should_alert"] or (wr["leg"]["id"], u["user_id"]) in direct_alerted:
                 continue
             send_message(build_weekend_alert_message(wr, u, user_label(u["user_id"], settings_cache), comparison))
             # Fatia D3 (14/08/2026): mesma proteção do insert de rota acima, e

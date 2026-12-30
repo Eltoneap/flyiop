@@ -7,6 +7,25 @@ contexto de por que essas 3 colunas saíram do formulário de Configurações.
 
 Caminho do SQL Editor: **Supabase → projeto FlyIop → SQL Editor.**
 
+## Fonte de preço (SerpApi ou fli)
+
+Vale depois de `sql/serpapi_fonte.sql`. Uma fonte por vez, trocada só à mão:
+```sql
+update system_config set price_source = 'none', updated_at = now();
+```
+- `serpapi`: normal.
+- `none`: nenhuma consulta de voo direto; Travelpayouts segue.
+- `fli`: reserva. Religa radar, confirmação e lote, que ainda obedecem aos
+  próprios kill-switches abaixo.
+
+Consultas do mês, última varredura e último sucesso (limite de 248 por mês):
+```sql
+select value from bot_state where key = 'serpapi_state';
+```
+A chave fica só no secret `SERPAPI_API_KEY` do GitHub. Se vazar, gere outra no
+painel da SerpApi e troque o secret; não muda código. No log do Actions,
+procure `[serpapi]`.
+
 ## Kill-switch (lote diário de consulta ao vivo — Google Flights)
 
 **Alerta de bloqueio no Telegram: normalmente não requer ação.** O sistema

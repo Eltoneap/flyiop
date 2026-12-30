@@ -27,7 +27,7 @@ import weekends  # noqa: E402
 TODAY = date(2026, 12, 30)
 NOW = datetime(2026, 12, 30, 15, 0, tzinfo=timezone.utc)  # 12h em Brasília
 CUTOFF = "2027-01-29"
-CONFIG = {"radar_enabled": True, "weekend_buying_cutoff_date": CUTOFF, "suspicious_below_avg_pct": 50}
+CONFIG = {"price_source": "fli", "radar_enabled": True, "weekend_buying_cutoff_date": CUTOFF, "suspicious_below_avg_pct": 50}
 
 
 def weekend_legs(first_friday: date, last_friday: date) -> list[dict]:
@@ -339,7 +339,7 @@ class BatchTest(unittest.TestCase):
         near = date.today() + timedelta(days=20)
         leg = {**JULY_ON[0], "outbound_date": near.isoformat()}
         for radar_on in (True, False):
-            config = {"radar_enabled": radar_on,
+            config = {"price_source": "fli", "radar_enabled": radar_on,
                       "weekend_buying_cutoff_date": (near + timedelta(days=1)).isoformat()}
             with patch("live_check.get_active_legs", return_value=[leg]):
                 self.assertEqual(live_check.select_batch(config), [])

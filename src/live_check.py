@@ -45,6 +45,7 @@ from supabase_client import (
     DEFAULT_SETTINGS,
     LIVE_QUERY_BUDGET_KEY,
     config_int,
+    fli_is_on,
     get_json_state,
     get_last_successful_live_check,
     get_weekend_block_streak,
@@ -438,6 +439,9 @@ def run_daily_batch(system_settings: dict, settings_by_user: dict[str, dict],
     select_batch). `settings_by_user` é carga opaca: esta função transporta até
     a avaliação e nunca inspeciona — nenhuma decisão de lote depende de quem
     são os usuários."""
+    if not fli_is_on(system_settings):
+        print("[live-check] fli em reserva (price_source) — lote não roda")
+        return [], False
     if not system_settings.get("fast_flights_enabled", True):
         print("[live-check] kill-switch desligado (fast_flights_enabled=false) — lote não roda hoje")
         return [], False

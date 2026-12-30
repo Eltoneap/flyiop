@@ -237,7 +237,8 @@ class LoadRadarGridForLegsTest(unittest.TestCase):
             today, grid = radar_check.load_radar_grid_for_legs([leg])
         self.assertEqual(today, date.today())
         self.assertEqual(grid, [])
-        called_dates, since_iso = mock_get.call_args.args
+        called_dates, since_iso, source = mock_get.call_args.args
+        self.assertEqual(source, "fli")  # nunca lê preço da SerpApi
         self.assertEqual(called_dates, [leg["outbound_date"]])
         since_dt = datetime.fromisoformat(since_iso)
         age = datetime.now(timezone.utc) - since_dt

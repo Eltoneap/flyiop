@@ -6,6 +6,12 @@ import requests
 
 from scrape_schedule import current_brt_date
 
+# system_config.price_source (sql/serpapi_fonte.sql): uma fonte por vez. "fli" só
+# à mão; valor ausente ou desconhecido não liga nenhuma. A mesma palavra marca a
+# origem de cada linha da grade, do histórico e do alerta.
+SOURCE_SERPAPI = "serpapi"
+SOURCE_FLI = "fli"
+
 DEFAULT_SETTINGS = {
     "window_3d_pct": 10,
     "window_7d_pct": 15,
@@ -43,7 +49,14 @@ DEFAULT_SYSTEM_CONFIG = {
     "radar_daily_block_budget": 48,
     "radar_blocks_per_round": 8,
     "live_daily_query_budget": 24,  # confirmação do radar + lote ao vivo
+    # Os tetos acima só valem com a fonte "fli", hoje reserva.
+    "price_source": SOURCE_SERPAPI,
 }
+
+
+def fli_is_on(system_config: dict) -> bool:
+    """Só com escolha explícita: falha da SerpApi nunca liga o `fli`."""
+    return system_config.get("price_source") == SOURCE_FLI
 
 
 def config_int(system_config: dict, key: str) -> int:
@@ -101,7 +114,7 @@ def get_system_config() -> dict | None:
             "system_config?select=suspicious_below_avg_pct,fast_flights_enabled,"
             "fast_flights_daily_batch_size,weekend_buying_cutoff_date,"
             "radar_enabled,radar_precision_max_per_run,radar_daily_block_budget,"
-            "radar_blocks_per_round,live_daily_query_budget&limit=1"
+            "radar_blocks_per_round,live_daily_query_budget,price_source&limit=1"
         ),
         headers=_headers(), timeout=30,
     )
@@ -345,12 +358,15 @@ def get_weekend_leg_price_history(leg_id: str, days: int | None = None) -> list[
 
 def insert_weekend_alert_log(leg_id: str, price: float, reason: str | None, *,
                              is_ceiling_alert: bool, is_opportunity_alert: bool,
-                             user_id: str | None, is_unconfirmed: bool = False) -> None:
+                             user_id: str | None, is_unconfirmed: bool = False,
+                             source: str | None = None) -> None:
     """Mesma tabela alert_log das rotas flexíveis (Etapa 3), só que via leg_id.
 
     `is_unconfirmed` (30/12/2026): alerta com o preço do radar, sem
     confirmação. Fica fora do cooldown do alerta confirmado
     (`get_last_weekend_leg_alert`), para nunca segurar o confirmado depois.
+
+    `source` (30/12/2026): 'serpapi' no alerta de voo direto; nulo nos demais.
 
     `is_ceiling_alert`/`is_opportunity_alert` (Fatia D2, 13/08/2026):
     keyword-only e sem default — ver `insert_alert_log` acima, mesmo motivo.
@@ -376,7 +392,7 @@ def insert_weekend_alert_log(leg_id: str, price: float, reason: str | None, *,
     payload = {
         "leg_id": leg_id, "price": price, "reason": reason,
         "is_ceiling_alert": is_ceiling_alert, "is_opportunity_alert": is_opportunity_alert,
-        "user_id": user_id, "is_unconfirmed": is_unconfirmed,
+        "user_id": user_id, "is_unconfirmed": is_unconfirmed, "source": source,
     }
     resp = requests.post(_url("alert_log"), headers=_headers(), json=payload, timeout=30)
     resp.raise_for_status()
@@ -456,8 +472,10 @@ def get_weekend_leg_counts(cutoff: str) -> dict[str, tuple[int, int]]:
     }
 
 
-def get_last_weekend_leg_alert(leg_id: str, alert_type: str, user_id: str) -> dict | None:
+def get_last_weekend_leg_alert(leg_id: str, alert_type: str, user_id: str,
+                               source: str | None = None) -> dict | None:
     """Último alerta enviado da perna, DO TIPO PEDIDO e DAQUELE USUÁRIO.
+    Com `source`, só os daquela fonte.
 
     `alert_type` (Fatia D2, 13/08/2026): antes só filtrava por `leg_id`,
     deixando um alerta de teto segurar um de oportunidade e vice-versa (bug
@@ -492,6 +510,8 @@ def get_last_weekend_leg_alert(leg_id: str, alert_type: str, user_id: str) -> di
         "order": "sent_at.desc",
         "limit": 1,
     }
+    if source:
+        params["source"] = f"eq.{source}"
     resp = requests.get(_url("alert_log"), headers=_headers(), params=params, timeout=30)
     resp.raise_for_status()
     rows = resp.json()
@@ -667,6 +687,7 @@ def set_weekend_scrape_state(**fields) -> None:
 
 RADAR_ROUND_STATE_KEY = "radar_round_state"
 LIVE_QUERY_BUDGET_KEY = "live_query_budget"
+SERPAPI_STATE_KEY = "serpapi_state"
 
 
 def get_json_state(key: str) -> dict:
@@ -718,8 +739,9 @@ def upsert_weekend_radar_grid(rows: list[dict]) -> None:
     resp.raise_for_status()
 
 
-def get_weekend_radar_grid_for_dates(dates: list[str], since_iso: str) -> list[dict]:
-    """Linhas da grade do radar para as datas pedidas, só as gravadas dentro
+def get_weekend_radar_grid_for_dates(dates: list[str], since_iso: str, source: str) -> list[dict]:
+    """Linhas da grade para as datas pedidas, só da fonte pedida (a do `fli`
+    pode ser de voo com escala, a da SerpApi é só direto) e gravadas dentro
     da janela de frescor (`since_iso`, tipicamente agora−24h) — grade mais
     velha que isso é tratada como morta: o gatilho de precisão não dispara
     sobre preço que pode já ter mudado (radar_check.py:load_radar_candidates).
@@ -732,6 +754,7 @@ def get_weekend_radar_grid_for_dates(dates: list[str], since_iso: str) -> list[d
     params = {
         "flight_date": f"in.({','.join(unique_dates)})",
         "swept_at": f"gte.{since_iso}",
+        "source": f"eq.{source}",
         "select": "origin,destination,flight_date,price,swept_at",
     }
     resp = requests.get(_url("weekend_radar_grid"), headers=_headers(), params=params, timeout=30)

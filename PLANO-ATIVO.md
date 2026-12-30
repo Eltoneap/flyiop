@@ -2497,6 +2497,50 @@ rodadas agendadas.
 `dashboard.js:99/661`, `main.py` (`_target_months`, `_days_ahead`) e
 `bot_commands.py:27`.
 
+### Nova fonte principal: SerpApi — implementada em 30/12/2026, verificação em produção pendente
+
+**Autorizada pelo Elton em 30/12/2026.** Engine `google_flights_calendar`.
+Substitui o radar, a confirmação e o lote do `fli` (Fase 1 acima), que ficam de
+reserva. Teste do Elton no mesmo dia: trouxe todos os dias de 02/07 a
+31/10/2027; 02/07 e 03/09 bateram com o site; em 10/09 deu R$ 336 e o site
+citava "a partir de R$ 308" (diferença não explicada).
+
+- **Consulta:** 4 por varredura (GIG→BSB, SDU→BSB, BSB→GIG, BSB→SDU), só ida, 1
+  adulto, econômica, em reais, **só voo direto** (`stops=1`, conferido na
+  documentação da engine). Da primeira à última data pendente, até 200 dias,
+  dentro do alcance de 305.
+- **Limites (revisão do Elton, 30/12/2026):** 2 varreduras por dia, nenhuma
+  antes das 6h de Brasília e com 10h ou mais entre elas (alvo: 7h23 e 19h23);
+  248 consultas por mês de Brasília (31 dias x 8), contadas em `bot_state`
+  (`serpapi_state`) antes de cada uma. Sem nova tentativa. Atraso do GitHub
+  desloca o horário; primeira varredura depois das 14h deixa o dia com uma só.
+- **Gravação:** `weekend_radar_grid` (todos os dias) e `weekend_radar_reading`
+  (só datas pendentes), com `source = 'serpapi'`. Cada fonte só lê as próprias
+  linhas: preço antigo do `fli`, que pode ter escala, não se mistura.
+- **Alerta direto,** sem confirmação: preço abaixo ou igual ao teto. Na volta,
+  vale o dia mais barato entre domingo e segunda. Uma mensagem por rodada.
+  Repetição: mesma regra de sempre, contada só entre alertas da SerpApi (o da
+  Travelpayouts pode ser de voo com escala e não segura o direto). Preço muito
+  abaixo da média sai com aviso.
+- **Falha** (erro, chave ausente, cota): 1 aviso por dia, com o último
+  mapeamento que deu certo. O robô nunca passa para o `fli` sozinho.
+- **Chave:** só no secret `SERPAPI_API_KEY`, entregue a um único passo do
+  `daily.yml`. Os erros da `requests` trazem a URL com a chave; nenhum sai de
+  `serpapi_client.py`. Coberto por teste.
+- **Tela Compras:** mostra o preço direto do dia que ela já exibe na volta
+  (domingo ou segunda), ainda com o selo "não confirmado". O dia mais barato só
+  aparece no alerta. Site e Travelpayouts ficam como estão (decisão do Elton).
+- **Para depois:** mostrar no site a volta mais barata entre domingo e segunda.
+  Exige coluna nova e ajuste na tela.
+- **Fica defasado:** Dashboard, "Consulta de preço ao vivo: ativa" descreve o
+  lote do `fli`.
+
+**SQL:** `sql/serpapi_fonte.sql` rodado e conferido pelo Elton em 30/12/2026
+("serpapi, 0, 0, 0, true, true"). **Verificação pendente:** primeiro run, que o
+Elton dispara à mão. **Testes:** suíte com
+484 aprovados e 9 pulados, também com a rede bloqueada; SQL e rollback num
+Postgres 16 local descartável. Nenhuma consulta real foi feita pelo código.
+
 ### Fase 2 — janela ideal de compra (NÃO iniciada)
 
 Números do Elton (30/12/2026): janela de **60 a 160 dias** antes do voo e

@@ -60,6 +60,7 @@ RETURN_LEG = {
 # Fatia D4 (15/08/2026): o lote lê SÓ configuração de sistema. `SETTINGS_BY_USER`
 # é carga opaca que run_daily_batch transporta até a avaliação e nunca inspeciona.
 SYSTEM_SETTINGS = {
+    "price_source": "fli",  # reserva ligada à mão: é o que estes testes cobrem
     "fast_flights_enabled": True,
     "fast_flights_daily_batch_size": 20,
     "suspicious_below_avg_pct": 50,

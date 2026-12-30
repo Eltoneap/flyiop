@@ -289,6 +289,48 @@ def build_unconfirmed_alert_messages(items: list[dict]) -> list[str]:
     return messages
 
 
+WEEKDAYS_BR = ("segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo")
+
+
+def build_direct_alert_messages(items: list[dict]) -> list[str]:
+    """Voo direto abaixo ou igual ao teto, visto pela SerpApi (30/12/2026).
+    Uma mensagem por rodada, dividida só pelo tamanho que o Telegram aceita.
+    `items`: saída de serpapi_check.direct_alert_items, com `who` em cada
+    usuário. Todos vêm da mesma varredura, por isso o horário sai uma vez."""
+    messages = []
+    for start in range(0, len(items), UNCONFIRMED_ITEMS_PER_MESSAGE):
+        chunk = items[start:start + UNCONFIRMED_ITEMS_PER_MESSAGE]
+        day, seen_time = _brt_datetime(chunk[0]["seen_at"]).split(" às ")
+        today = _brt_datetime(datetime.now(timezone.utc).isoformat()).split(" às ")[0]
+        seen = seen_time if day == today else f"{seen_time} de {day}"
+        parts = [f"✈️ <b>Voo direto, visto às {seen}. Confira no site antes de comprar</b>"]
+        for item in chunk:
+            direction = "Ida" if item["direction"] == "outbound" else "Volta"
+            weekday = WEEKDAYS_BR[date.fromisoformat(item["date"]).weekday()]
+            link = google_flights_link(item["origin"], item["destination"], item["date"])
+            lines = [
+                f"<b>{direction} {weekday} {format_date_br(item['date'])}: R$ {item['price']:.2f}</b>",
+                "👤 " + " · ".join(f"{u['who']}: teto R$ {u['ceiling']:.0f}" for u in item["users"]),
+                f"📍 {item['airport']}",
+            ]
+            if item["suspicious"]:
+                lines.append("🔍 Muito abaixo da média: pode ser erro da fonte")
+            lines.append(f'🔗 <a href="{link}">Google Flights</a>')
+            parts.append("\n".join(lines))
+        messages.append("\n\n".join(parts))
+    return messages
+
+
+def build_serpapi_failure_message(reason: str, last_success_at: str | None) -> str:
+    last = _brt_datetime(last_success_at) if last_success_at else "nenhum ainda"
+    return "\n".join([
+        "🚫 <b>Busca de preços (SerpApi) com problema</b>",
+        f"Motivo: {reason}.",
+        f"Último mapeamento que deu certo: {last}.",
+        "Aviso enviado no máximo 1 vez por dia. O robô não troca de fonte sozinho.",
+    ])
+
+
 def build_weekly_weekend_summary(weekend_reports: list[dict], per_user: list[dict], cutoff: str) -> str:
     """Resumo semanal curado (segundas-feiras): 10 pernas mais baratas + 10
     mais próximas, sem listar as ~132 inteiras (a mensagem cresceria demais).

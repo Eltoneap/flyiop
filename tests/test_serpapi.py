@@ -1,0 +1,559 @@
+"""SerpApi como fonte principal (30/12/2026): consulta, limites, gravação,
+alerta de voo direto, `fli` em reserva e sigilo da chave.
+
+100% simulado: a camada de rede da `requests` é trocada por uma falsa. Nada sai
+para a rede. Uso: python -m pytest tests/test_serpapi.py
+"""
+import contextlib
+import copy
+import io
+import json
+import os
+import re
+import sys
+import traceback
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
+
+import requests
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+import live_check  # noqa: E402
+import main  # noqa: E402
+import radar_check  # noqa: E402
+import serpapi_check  # noqa: E402
+import serpapi_client  # noqa: E402
+import supabase_client  # noqa: E402
+import telegram_notifier  # noqa: E402
+
+FAKE_KEY = "chave-falsa+de/teste"  # com símbolos, para testar a forma codificada
+NOW = datetime(2026, 12, 30, 15, 0, tzinfo=timezone.utc)  # 12h em Brasília
+CONFIG = {"price_source": "serpapi", "radar_enabled": True, "fast_flights_enabled": True,
+          "weekend_buying_cutoff_date": "2027-01-29", "suspicious_below_avg_pct": 50}
+
+
+def weekend_legs(first_friday: date, last_friday: date) -> list[dict]:
+    legs = []
+    friday = first_friday
+    while friday <= last_friday:
+        for direction in ("outbound", "return"):
+            legs.append({
+                "id": f"{direction}-{friday}", "direction": direction, "outbound_date": friday.isoformat(),
+                "return_sunday": (friday + timedelta(days=2)).isoformat(),
+                "return_monday": (friday + timedelta(days=3)).isoformat(),
+                "ceilings_by_user": {"user-a": 300.0},
+            })
+        friday += timedelta(days=7)
+    return legs
+
+
+JULY_ON = weekend_legs(date(2027, 7, 2), date(2027, 11, 26))
+OUT, BACK = JULY_ON[0], JULY_ON[1]  # ida sexta 02/07; volta 04/07 (dom) ou 05/07 (seg)
+
+
+class FakeClock(datetime):
+    current = NOW
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.current
+
+
+def response(body, status=200) -> requests.Response:
+    r = requests.Response()
+    r.status_code = status
+    r._content = (body if isinstance(body, str) else json.dumps(body)).encode()
+    return r
+
+
+class FakeNetwork:
+    """No lugar do envio da `requests`: guarda cada acesso e responde o que o
+    teste mandar (uma resposta, um erro, ou uma função do endereço)."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.queries = []
+
+    def send(self, request, **_kwargs):
+        self.queries.append({k: v[0] for k, v in parse_qs(urlparse(request.url).query).items()})
+        answer = self.answer
+        if isinstance(answer, type):  # classe de erro
+            raise answer(f"Max retries exceeded with url: {request.url}", request=request)
+        return answer(self.queries[-1]) if callable(answer) else answer
+
+    def patched(self):
+        return patch("requests.adapters.HTTPAdapter.send", side_effect=self.send)
+
+
+def every_day(query, price=250):
+    day, end = date.fromisoformat(query["date_range_start"]), date.fromisoformat(query["date_range_end"])
+    prices = []
+    while day <= end:
+        prices.append({"outbound_date": day.isoformat(), "price": price})
+        day += timedelta(days=1)
+    return response({"search_parameters": {"type": "2", "stops": "1", "currency": "BRL"}, "prices": prices})
+
+
+def fetch(answer):
+    network = FakeNetwork(answer)
+    with network.patched():
+        result = serpapi_client.fetch_calendar("GIG", "BSB", date(2027, 7, 2), date(2027, 7, 5), FAKE_KEY)
+    return result, network
+
+
+class ClientTest(unittest.TestCase):
+    def test_exact_parameters(self):
+        _, network = fetch(every_day)
+        self.assertEqual(network.queries, [{
+            "engine": "google_flights_calendar", "departure_id": "GIG", "arrival_id": "BSB", "type": "2",
+            "date_range_start": "2027-07-02", "date_range_end": "2027-07-05", "stops": "1",
+            "currency": "BRL", "gl": "br", "hl": "pt-br", "adults": "1", "travel_class": "1",
+            "api_key": FAKE_KEY,
+        }])
+
+    def test_bad_items_are_ignored(self):
+        prices, _ = fetch(response({"prices": [
+            {"outbound_date": "2027-07-02", "price": 290}, {"outbound_date": "2027-07-03"},
+            {"outbound_date": "2027-07-04", "price": 0}, {"outbound_date": "2027-07-05", "price": True},
+            {"outbound_date": "2028-01-01", "price": 100}, {"price": 100},
+        ]}))
+        self.assertEqual(prices, {"2027-07-02": 290.0})
+
+    def test_every_failure_is_one_access_and_a_serpapi_error(self):
+        cases = {
+            "rede": requests.ConnectionError, "demora": requests.ReadTimeout,
+            "500": response({}, 500), "redirecionamento": response("", 302), "não é JSON": response("<html>"),
+            "lista": response([]), "erro com 200": response({"error": "Google hasn't returned any results"}),
+            "sem preço": response({"prices": []}),
+            "com escala": response({"search_parameters": {"stops": "0"}, "prices": [
+                {"outbound_date": "2027-07-02", "price": 100}]}),
+            "em dólar": response({"search_parameters": {"currency": "USD"}, "prices": [
+                {"outbound_date": "2027-07-02", "price": 100}]}),
+        }
+        for name, answer in cases.items():
+            with self.subTest(name):
+                network = FakeNetwork(answer)
+                with network.patched(), self.assertRaises(serpapi_client.SerpApiError) as caught:
+                    serpapi_client.fetch_calendar("GIG", "BSB", date(2027, 7, 2), date(2027, 7, 5), FAKE_KEY)
+                self.assertEqual(len(network.queries), 1)
+                self.assertFalse(caught.exception.stop)
+
+    def test_account_errors_stop_the_sweep(self):
+        for status in (401, 403, 429):
+            with self.subTest(status), self.assertRaises(serpapi_client.SerpApiError) as caught:
+                fetch(response({"error": "x"}, status))
+            self.assertTrue(caught.exception.stop)
+
+
+class SweepCase(unittest.TestCase):
+    """Varredura com o banco em memória."""
+
+    def setUp(self):
+        self.state, self.saved_states = {}, []
+        self.grid, self.readings, self.sent = [], [], []
+
+    def sweep(self, answer=every_day, now=NOW, key=FAKE_KEY, legs=JULY_ON, config=CONFIG, save_error=None,
+              grid_error=None):
+        network = self.network = FakeNetwork(answer)
+        FakeClock.current = now
+        brt = (now - timedelta(hours=3)).date().isoformat()
+        output = io.StringIO()
+
+        def save(_key, value):
+            if save_error:
+                raise save_error
+            self.state = copy.deepcopy(value)
+            self.saved_states.append((len(network.queries), self.state))
+
+        def save_grid(rows):
+            if grid_error:
+                raise grid_error
+            self.grid += rows
+
+        with network.patched(), \
+             patch.dict(os.environ, {"SERPAPI_API_KEY": key}), \
+             patch("serpapi_check.datetime", FakeClock), \
+             patch("serpapi_check.current_brt_date", return_value=brt), \
+             patch("serpapi_check.get_active_legs", return_value=legs), \
+             patch("serpapi_check.get_json_state", side_effect=lambda _k: copy.deepcopy(self.state)), \
+             patch("serpapi_check.set_json_state", side_effect=save), \
+             patch("serpapi_check.send_message", side_effect=self.sent.append), \
+             patch("radar_check.upsert_weekend_radar_grid", side_effect=save_grid), \
+             patch("radar_check.insert_weekend_radar_readings", side_effect=self.readings.extend), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            try:
+                self.result = serpapi_check.run_sweep(config)
+            finally:
+                self.output = output.getvalue()
+        return network.queries
+
+
+class SweepTest(SweepCase):
+    def test_four_queries_from_first_to_last_pending_date_within_reach(self):
+        queries = self.sweep()
+        self.assertEqual([(q["departure_id"], q["arrival_id"]) for q in queries],
+                         [("GIG", "BSB"), ("SDU", "BSB"), ("BSB", "GIG"), ("BSB", "SDU")])
+        # Alcance em 30/12/2026: 31/10/2027. Última sexta 29/10; domingo 31/10.
+        self.assertEqual({(q["date_range_start"], q["date_range_end"]) for q in queries},
+                         {("2027-07-02", "2027-10-29"), ("2027-07-04", "2027-10-31")})
+
+    def test_range_never_passes_200_days(self):
+        legs = weekend_legs(date(2027, 2, 5), date(2027, 10, 29))
+        for query in self.sweep(legs=legs):
+            days = date.fromisoformat(query["date_range_end"]) - date.fromisoformat(query["date_range_start"])
+            self.assertEqual(days.days + 1, 200)
+
+    def test_direction_without_pending_leg_is_not_queried(self):
+        self.assertEqual([q["arrival_id"] for q in self.sweep(legs=[OUT])], ["BSB", "BSB"])
+        self.state = {}
+        self.assertEqual(self.sweep(legs=[]), [])
+
+    def test_grid_gets_every_day_and_history_only_pending_dates(self):
+        self.sweep()
+        self.assertEqual(len(self.grid), 4 * 120)
+        pending = {leg["outbound_date"] for leg in JULY_ON} | {leg["return_sunday"] for leg in JULY_ON} \
+            | {leg["return_monday"] for leg in JULY_ON}
+        self.assertTrue(self.readings)
+        self.assertLessEqual({r["flight_date"] for r in self.readings}, pending)
+        self.assertEqual({(r["source"], r["swept_at"], r["currency"]) for r in self.grid + self.readings},
+                         {("serpapi", NOW.isoformat(), "BRL")})
+
+    def test_each_query_is_counted_before_it_goes_out(self):
+        self.sweep()
+        counted_first = [(done, s["queries"]) for done, s in self.saved_states[:4]]
+        self.assertEqual(counted_first, [(0, 1), (1, 2), (2, 3), (3, 4)])
+
+    def test_uncountable_query_never_goes_out(self):
+        with self.assertRaises(RuntimeError):
+            self.sweep(save_error=RuntimeError("banco fora"))
+        self.assertEqual(self.network.queries, [])
+
+    def rounds(self, first_utc, days, delays=(0,)):
+        """Rodadas reais do daily.yml (a cada 4h), com atraso em minutos."""
+        made = []
+        for i in range(days * 6):
+            now = first_utc + timedelta(hours=4 * i, minutes=delays[i % len(delays)])
+            if self.sweep(now=now):
+                made.append(now - timedelta(hours=3))  # Brasília
+        return made
+
+    def test_on_time_rounds_sweep_at_7h23_and_19h23(self):
+        made = self.rounds(datetime(2027, 1, 4, 6, 23, tzinfo=timezone.utc), days=5)  # 3h23 em Brasília
+        self.assertEqual([at.strftime("%H:%M") for at in made], ["07:23", "19:23"] * 5)
+
+    def test_late_rounds_keep_the_limits(self):
+        made = self.rounds(datetime(2027, 1, 4, 6, 23, tzinfo=timezone.utc), days=20, delays=(0, 200, 35, 90, 10))
+        self.assertTrue(made)
+        self.assertTrue(all(b - a >= timedelta(hours=10) for a, b in zip(made, made[1:])))
+        self.assertTrue(all(at.hour >= 6 for at in made))
+        days = [at.date() for at in made]
+        self.assertLessEqual(max(days.count(d) for d in days), 2)
+
+    def test_nothing_before_six_in_brasilia(self):
+        self.assertEqual(self.sweep(now=datetime(2027, 1, 4, 8, 59, tzinfo=timezone.utc)), [])
+        self.assertEqual(self.result["reason"], "too_early")
+        self.assertEqual(len(self.sweep(now=datetime(2027, 1, 4, 9, 0, tzinfo=timezone.utc))), 4)
+
+    def test_interval_is_ten_hours(self):
+        self.state = {"last_sweep_at": (NOW - timedelta(hours=9, minutes=59)).isoformat()}
+        self.assertEqual(self.sweep(), [])
+        self.state = {"last_sweep_at": (NOW - timedelta(hours=10)).isoformat()}
+        self.assertEqual(len(self.sweep()), 4)
+
+    def test_failed_sweep_is_not_retried_in_the_next_round(self):
+        self.assertEqual(len(self.sweep(requests.ConnectionError)), 4)
+        self.assertEqual(self.sweep(now=NOW + timedelta(hours=4)), [])
+
+    def test_month_of_31_days_fits_exactly(self):
+        made = self.rounds(datetime(2027, 1, 1, 6, 23, tzinfo=timezone.utc), days=31)
+        self.assertEqual(len(made), 62)
+        self.assertEqual(self.state["queries"], 248)
+        self.assertEqual(self.sent, [])
+
+    def test_monthly_limit_is_hard_and_resets_next_month(self):
+        self.state = {"month": "2027-01", "queries": 248}
+        self.assertEqual(self.sweep(now=datetime(2027, 1, 31, 12, 0, tzinfo=timezone.utc)), [])
+        self.assertEqual(len([m for m in self.sent if "248" in m]), 1)
+        self.assertEqual(len(self.sweep(now=datetime(2027, 2, 1, 12, 0, tzinfo=timezone.utc))), 4)
+        self.assertEqual(self.state["queries"], 4)
+
+    def test_no_partial_sweep_at_the_end_of_the_quota(self):
+        self.state = {"month": "2026-12", "queries": 245}
+        self.assertEqual(self.sweep(), [])
+
+    def test_off_makes_zero_queries(self):
+        for source in ("fli", "none", None):
+            self.assertEqual(self.sweep(config={**CONFIG, "price_source": source}), [])
+
+
+class WarningTest(SweepCase):
+    def test_one_warning_a_day_with_the_last_good_sweep(self):
+        self.sweep()
+        self.assertEqual(self.sent, [])
+        self.sweep(response({"error": "x"}, 429), now=NOW + timedelta(hours=20))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("cota", self.sent[0])
+        self.assertIn("30/12 às 12:00", self.sent[0])
+        self.sweep(response({"error": "x"}, 429), now=NOW + timedelta(hours=32))
+        self.assertEqual(len(self.network.queries), 1)
+        self.assertEqual(len(self.sent), 1)
+        self.sweep(response({"error": "x"}, 429), now=NOW + timedelta(hours=44))
+        self.assertEqual(len(self.sent), 2)
+
+    def test_account_error_stops_at_the_first_query(self):
+        self.assertEqual(len(self.sweep(response({"error": "x"}, 401))), 1)
+
+    def test_one_bad_direction_does_not_lose_the_others(self):
+        queries = self.sweep(lambda q: response({}, 500) if q["departure_id"] == "SDU" else every_day(q))
+        self.assertEqual(len(queries), 4)
+        self.assertEqual({r["origin"] for r in self.grid}, {"GIG", "BSB"})
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("last_success_at", self.state)
+
+    def test_missing_key_warns_once_without_query_or_count(self):
+        for hours in (0, 4):
+            self.assertEqual(self.sweep(key="", now=NOW + timedelta(hours=hours)), [])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("nenhum ainda", self.sent[0])
+        self.assertEqual(self.state["queries"], 0)
+
+    def test_database_failure_is_warned(self):
+        self.sweep(grid_error=RuntimeError("500"))
+        self.assertIn("gravar", self.sent[0])
+        self.assertNotIn("last_success_at", self.state)
+
+
+class KeySecrecyTest(SweepCase):
+    FORMS = (FAKE_KEY, requests.utils.quote(FAKE_KEY, safe=""))
+
+    def assertNoKey(self, text):
+        for form in self.FORMS:
+            self.assertNotIn(form, text)
+
+    def test_key_never_reaches_log_telegram_or_database(self):
+        echo = {"error": f"Invalid key {self.FORMS[0]} at https://serpapi.com/search?api_key={self.FORMS[1]}"}
+        answers = [every_day, requests.ConnectionError, requests.ReadTimeout, requests.TooManyRedirects,
+                   response(echo, 401), response(echo, 429), response(echo, 500), response(echo),
+                   response(self.FORMS[0])]
+        for answer in answers:
+            with self.subTest(str(answer)):
+                self.setUp()
+                self.assertTrue(self.sweep(answer))
+                self.assertNoKey(self.output)
+                self.assertNoKey(json.dumps([self.state, self.sent, self.grid, self.readings], ensure_ascii=False))
+
+    def test_the_fake_network_really_puts_the_key_in_the_error(self):
+        """Sem isto, o teste acima passaria mesmo sem proteção."""
+        with FakeNetwork(requests.ConnectionError).patched(), self.assertRaises(requests.ConnectionError) as caught:
+            requests.get(serpapi_client.SERPAPI_URL, params={"api_key": FAKE_KEY}, timeout=1)
+        self.assertIn(self.FORMS[1], str(caught.exception))
+
+    def test_error_carries_no_original_exception(self):
+        try:
+            fetch(requests.ConnectionError)
+        except serpapi_client.SerpApiError as error:
+            self.assertIsNone(error.__cause__)
+            self.assertIsNone(error.__context__)
+            self.assertNoKey(traceback.format_exc() + repr(error) + error.detail)
+        else:
+            self.fail("deveria falhar")
+
+    def test_workflow_gives_the_key_to_one_step_only(self):
+        for path in (ROOT / ".github/workflows").glob("*.yml"):
+            text = path.read_text()
+            if path.name != "daily.yml":
+                self.assertNotIn("SERPAPI", text)
+        steps = (ROOT / ".github/workflows/daily.yml").read_text().split("\n      - ")
+        with_key = [s for s in steps if "secrets.SERPAPI_API_KEY" in s]
+        self.assertEqual(len(with_key), 1)
+        self.assertIn("run: python src/serpapi_check.py", with_key[0])
+        self.assertNotIn("echo", with_key[0])
+
+    def test_no_file_of_the_repository_holds_a_real_key(self):
+        """Chave da SerpApi: 64 caracteres hexadecimais."""
+        for folder in ("src", "tests", "sql", "docs/js", ".github", "scripts"):
+            for path in (ROOT / folder).rglob("*"):
+                if path.suffix in (".py", ".yml", ".sql", ".js"):
+                    self.assertIsNone(re.search(r"\b[0-9a-f]{64}\b", path.read_text()), path)
+
+
+def grid_row(origin, destination, day, price, seen=NOW):
+    return {"origin": origin, "destination": destination, "flight_date": day, "price": price,
+            "swept_at": seen.isoformat()}
+
+
+class DirectAlertTest(unittest.TestCase):
+    def items(self, legs, grid, last=None, history=(), settings=None):
+        self.asked = []
+
+        def last_alert(leg_id, kind, user_id, source=None):
+            self.asked.append((leg_id, kind, user_id, source))
+            return last
+
+        with patch("serpapi_check.current_brt_date", return_value="2026-12-30"), \
+             patch("serpapi_check.get_last_weekend_leg_alert", side_effect=last_alert), \
+             patch("serpapi_check.get_weekend_leg_price_history", return_value=[{"price": p} for p in history]):
+            return serpapi_check.direct_alert_items(legs, grid, CONFIG, settings or {})
+
+    def test_return_uses_the_cheapest_of_sunday_and_monday(self):
+        grid = [grid_row("BSB", "GIG", "2027-07-04", 280), grid_row("BSB", "SDU", "2027-07-05", 240)]
+        item, = self.items([BACK], grid)
+        self.assertEqual((item["date"], item["airport"], item["price"]), ("2027-07-05", "SDU", 240))
+        item, = self.items([BACK], [grid[0]])
+        self.assertEqual(item["date"], "2027-07-04")
+
+    def test_equal_to_ceiling_alerts_and_above_does_not(self):
+        self.assertEqual(len(self.items([OUT], [grid_row("GIG", "BSB", "2027-07-02", 300)])), 1)
+        self.assertEqual(self.items([OUT], [grid_row("GIG", "BSB", "2027-07-02", 300.01)]), [])
+
+    def test_each_user_has_their_own_ceiling(self):
+        leg = {**OUT, "ceilings_by_user": {"user-a": 300.0, "user-b": 200.0, "user-c": None}}
+        item, = self.items([leg], [grid_row("GIG", "BSB", "2027-07-02", 250)])
+        self.assertEqual([u["user_id"] for u in item["users"]], ["user-a"])
+
+    def test_repeat_rules(self):
+        now = datetime.now(timezone.utc)
+        grid = [grid_row("GIG", "BSB", "2027-07-02", 250, seen=now)]
+        yesterday = (now - timedelta(days=1)).isoformat()
+        self.assertEqual(self.items([OUT], grid, {"sent_at": yesterday, "price": 250}), [])
+        self.assertEqual(len(self.items([OUT], grid, {"sent_at": yesterday, "price": 270})), 1)  # caiu mais de 5%
+        old = (now - timedelta(days=4)).isoformat()
+        self.assertEqual(len(self.items([OUT], grid, {"sent_at": old, "price": 250})), 1)
+        # Só alertas da SerpApi seguram: o da Travelpayouts pode ter escala.
+        self.assertEqual(self.asked, [(OUT["id"], "ceiling", "user-a", "serpapi")])
+
+    def test_same_reading_never_alerts_twice(self):
+        """Vale até para quem usa resumo diário, que não tem intervalo."""
+        now = datetime.now(timezone.utc)
+        grid = [grid_row("GIG", "BSB", "2027-07-02", 250, seen=now - timedelta(hours=4))]
+        last = {"sent_at": (now - timedelta(hours=3)).isoformat(), "price": 250}
+        self.assertEqual(self.items([OUT], grid, last, settings={"user-a": {"notification_mode": "daily_summary"}}), [])
+
+    def test_suspicious_price_alerts_with_a_warning(self):
+        grid = [grid_row("GIG", "BSB", "2027-07-02", 100)]
+        item, = self.items([OUT], grid, history=[500] * 5)
+        self.assertTrue(item["suspicious"])
+        item["users"][0]["who"] = "Elton"
+        self.assertIn("pode ser erro", telegram_notifier.build_direct_alert_messages([item])[0])
+
+    def test_message_has_everything(self):
+        now = datetime.now(timezone.utc)
+        item, = self.items([BACK], [grid_row("BSB", "SDU", "2027-07-05", 240, seen=now)])
+        item["users"][0]["who"] = "Elton"
+        message, = telegram_notifier.build_direct_alert_messages([item])
+        time_brt = (now - timedelta(hours=3)).strftime("%H:%M")
+        for expected in (f"Voo direto, visto às {time_brt}. Confira no site antes de comprar",
+                         "Volta segunda 05/07/2027", "SDU", "R$ 240.00", "teto R$ 300", "google.com/travel/flights"):
+            self.assertIn(expected, message)
+
+    def test_message_from_yesterday_says_the_day(self):
+        seen = datetime.now(timezone.utc) - timedelta(days=1)
+        item, = self.items([OUT], [grid_row("GIG", "BSB", "2027-07-02", 240, seen=seen)])
+        item["users"][0]["who"] = "Elton"
+        self.assertIn((seen - timedelta(hours=3)).strftime("visto às %H:%M de %d/%m"),
+                      telegram_notifier.build_direct_alert_messages([item])[0])
+
+    def test_grid_is_read_by_source_with_both_return_days(self):
+        with patch("serpapi_check.get_weekend_radar_grid_for_dates", return_value=[]) as mock_get:
+            serpapi_check.load_direct_grid([BACK])
+        dates, since, source = mock_get.call_args.args
+        self.assertEqual((dates, source), (["2027-07-04", "2027-07-05"], "serpapi"))
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(since)
+        self.assertAlmostEqual(age.total_seconds(), 10 * 3600, delta=5)
+
+
+class DatabaseFiltersTest(unittest.TestCase):
+    def test_grid_and_cooldown_filter_by_source(self):
+        env = {"SUPABASE_URL": "https://x.test", "SUPABASE_SERVICE_ROLE_KEY": "k"}
+        with patch.dict(os.environ, env), patch("supabase_client.requests.get", return_value=response([])) as get:
+            supabase_client.get_weekend_radar_grid_for_dates(["2027-07-02"], "t", "serpapi")
+            self.assertEqual(get.call_args.kwargs["params"]["source"], "eq.serpapi")
+            supabase_client.get_last_weekend_leg_alert("l", "ceiling", "u", source="serpapi")
+            self.assertEqual(get.call_args.kwargs["params"]["source"], "eq.serpapi")
+            supabase_client.get_last_weekend_leg_alert("l", "ceiling", "u")
+            self.assertNotIn("source", get.call_args.kwargs["params"])
+
+
+class FliReserveTest(unittest.TestCase):
+    def test_radar_and_batch_do_nothing_unless_fli_is_chosen(self):
+        for source in ("serpapi", "none", None):
+            config = {**CONFIG, "price_source": source}
+            with patch("radar_check.search_dates_block") as search, patch("live_check.check_live_price") as check, \
+                 patch("live_check.get_active_legs") as legs:
+                self.assertFalse(radar_check.run_sweep(config)["ran"])
+                self.assertEqual(live_check.run_daily_batch(config, {}), ([], False))
+            search.assert_not_called()
+            check.assert_not_called()
+            legs.assert_not_called()
+
+    def test_default_without_config_never_turns_fli_on(self):
+        self.assertFalse(supabase_client.fli_is_on({}))
+        self.assertFalse(supabase_client.fli_is_on(supabase_client.DEFAULT_SYSTEM_CONFIG))
+
+
+class MainFlowTest(unittest.TestCase):
+    STATE = {"stage": 0, "clean_days": 0, "blocked_today": False, "last_change_at": None,
+             "last_change_reason": None, "last_primary_run_date": None,
+             "last_batch_run_date": None, "batches_run_today": 0}
+
+    def run_main(self, cache_reports=(), grid_error=None):
+        now = datetime.now(timezone.utc)
+        grid = [grid_row("GIG", "BSB", "2027-07-02", 250, seen=now), grid_row("BSB", "GIG", "2027-07-05", 240, seen=now),
+                grid_row("BSB", "GIG", "2027-07-04", 400, seen=now)]
+        with patch("main.get_routes", return_value=[]), \
+             patch("main.get_all_settings", return_value=[{"user_id": "user-a", "display_name": "Elton"}]), \
+             patch("main.get_system_config", return_value=dict(CONFIG)), \
+             patch("main.current_brt_date", return_value="2026-12-30"), \
+             patch("serpapi_check.current_brt_date", return_value="2026-12-30"), \
+             patch("main.get_weekend_scrape_state", return_value=dict(self.STATE)), \
+             patch("main.set_weekend_scrape_state"), \
+             patch("main.LEG_LOAD_DIAGNOSTICS", {"degraded_no_settings": False}), \
+             patch("main.process_all_weekend_legs", return_value=list(cache_reports)), \
+             patch("main.get_active_legs", return_value=[OUT, BACK]), \
+             patch("main.load_direct_grid", side_effect=grid_error, return_value=grid), \
+             patch("serpapi_check.get_last_weekend_leg_alert", return_value=None), \
+             patch("serpapi_check.get_weekend_leg_price_history", return_value=[]), \
+             patch("main.update_weekend_leg") as self.update, \
+             patch("main.insert_weekend_alert_log") as self.log, \
+             patch("main.LiveQueryBudget.load") as self.budget, \
+             patch("main.load_radar_grid_for_legs") as self.fli_grid, \
+             patch("main.confirm_radar_candidates") as self.confirm, \
+             patch("main.run_daily_batch") as self.batch, \
+             patch("main.send_message") as self.send:
+            main.main()
+
+    def test_alerts_directly_without_touching_fli(self):
+        self.run_main()
+        for unused in (self.budget, self.fli_grid, self.confirm, self.batch):
+            unused.assert_not_called()
+        self.send.assert_called_once()  # as duas pernas numa mensagem só
+        self.assertIn("Volta segunda 05/07/2027", self.send.call_args.args[0])
+        self.assertEqual([(c.args[0], c.kwargs["source"], c.kwargs["is_ceiling_alert"]) for c in self.log.call_args_list],
+                         [(OUT["id"], "serpapi", True), (BACK["id"], "serpapi", True)])
+
+    def test_screen_price_matches_the_day_the_site_shows(self):
+        self.run_main()
+        prices = {c.args[0]: c.kwargs["radar_price"] for c in self.update.call_args_list}
+        self.assertEqual(prices, {OUT["id"]: 250.0, BACK["id"]: 400.0})  # o site mostra domingo
+        for call in self.update.call_args_list:
+            self.assertEqual(set(call.kwargs), {"radar_price", "radar_price_at", "radar_airport"})
+
+    def test_travelpayouts_alert_for_the_same_leg_is_not_sent_too(self):
+        report = {"leg": OUT, "status": "ok", "source": "cache", "should_alert": True, "price": 260.0,
+                  "degraded_alert": None, "per_user": [{"user_id": "user-a", "should_alert": True}]}
+        self.run_main([report])
+        self.send.assert_called_once()
+
+    def test_failure_is_visible_and_sends_nothing(self):
+        with self.assertRaises(SystemExit), patch("builtins.print"):
+            self.run_main(grid_error=RuntimeError("500"))
+        self.send.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
