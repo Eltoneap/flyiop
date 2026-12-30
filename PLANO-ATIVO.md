@@ -2,7 +2,7 @@
 
 > **Incidente 06-18/11/2026:** workflows agendados desativados pelo GitHub por inatividade do repositório (60 dias sem commit); 24 disparos do robô perdidos e buraco em `weekend_radar_precision_log`. Detalhe e evidência em `HISTORICO.md`, item 28.
 
-_Atualizado em 23/11/2026 (antes: 21/11/2026). Contém só o que está em execução ou pendente de aprovação/implementação. Tudo que já foi entregue (com data e decisões tomadas) está em `HISTORICO.md` — referencie por lá em vez de reproduzir aqui._
+_Atualizado em 30/12/2026 (antes: 23/11/2026). Contém só o que está em execução ou pendente de aprovação/implementação. Tudo que já foi entregue (com data e decisões tomadas) está em `HISTORICO.md` — referencie por lá em vez de reproduzir aqui._
 
 **Regra de apresentação (24/07/2026):** ao apresentar um plano ou atualização no chat, mostrar só a seção nova/alterada, nunca o arquivo inteiro. Para contexto, referenciar a seção pelo nome (ex.: "ver Parte 8 no HISTORICO.md") em vez de reproduzir. O arquivo completo fica no disco; o chat recebe só o delta. (Ver também `PROTOCOLO-DE-TRABALHO.md`.)
 
@@ -2329,3 +2329,82 @@ alarme.
 `workflow_dispatch`) depois do push, o log mostra `[healthcheck] ok:
 success` e o painel do Healthchecks mostra o check "up".
 
+---
+
+## Teste da página pública do Google Flights (30/12/2026) — escrito e testado com respostas simuladas; NÃO executado
+
+**Autorização do Elton (30/12/2026):** testar a página pública do Google
+Flights como fonte, com **no máximo 10 consultas no total, contando as novas
+tentativas automáticas**. Sem a v0.11.1 do `fli`: ela apaga cookies para
+passar pela página "Verifying...", e isso contorna bloqueio. Se aparecer
+"Verifying...", CAPTCHA ou bloqueio, para tudo e avisa.
+
+**Pergunta:** as respostas vazias são o "erro 13" (o `fli` relata que os
+endpoints que usamos passaram a exigir assinatura, commit `5c092f1`, e nossa
+versão lê a recusa como "sem voos")? E a página pública, lida pela v0.11.0,
+traz preço real a partir do GitHub Actions? Ponto que não fecha: o `fli` fala
+em "desde agosto", mas o radar trouxe grade completa em 10/12 e 15/12.
+
+**Desenho:** `.github/workflows/teste-pagina-publica.yml`, só manual, sem
+secrets (não grava no banco nem manda Telegram), uma única execução
+(`run_number` e `run_attempt` iguais a 1). `daily.yml` e `requirements.txt`
+não mudam.
+
+| Parte | Versão do `fli` | Consultas |
+|---|---|---|
+| A, `versao_atual.py` | `121d34f` (a do robô) | 2: `GetShoppingResults` GIG→BSB 30/07/2027; `GetCalendarGraph` GIG→BSB 02/07 a 31/08/2027 |
+| B, `versao_nova.py` | v0.11.0, `99693fa` | 6: ida 30/07, 10/09, 15/10/2027; volta 25/07, 12/09, 03/10/2027; GIG+SDU juntos |
+
+- **Limite:** `ClienteContado` (`comum.py`) substitui o cliente do `fli` nas
+  duas partes: 1 acesso por chamada, conta antes de acessar, não tenta de
+  novo, não segue redirecionamento. Total: 8 de 10.
+- **Para na hora:** HTTP diferente de 200, redirecionamento, erro de rede,
+  página sem resultados, duas páginas vazias seguidas. Parada na A impede a B.
+  O erro 13 não para: é o que se quer confirmar.
+- **Diagnóstico no log:** endereço final sem parâmetros, título, tamanho e a
+  regra que disparou. Nunca cookies nem HTML (repositório público).
+
+**Como ler:**
+
+| Resultado | Conclusão |
+|---|---|
+| A com erro 13, B com preço em 5 ou 6 datas | Causa confirmada, a página serve |
+| A com erro 13, B bloqueada | Causa confirmada, a página não serve a partir do GitHub |
+| A com dados | Falha intermitente; 2 consultas não bastam para descartar a causa |
+| A vazia com outro código | Outra causa; investigar antes de trocar |
+
+Preço também precisa bater: conferir 2 links no mesmo dia. Uma rodada não
+prova que aguenta uso diário.
+
+**Se um dia trocar de versão:** na v0.11.0 o `SearchDates` abre 1 página por
+data, até 10 em paralelo (uma volta do radar: de 24 para ~1.200 consultas).
+**Nunca trocar com o radar ligado.** Cada busca pode fazer até 9 acessos, e o
+`except Exception` de `check_live_price` esconderia bloqueio como "sem preço".
+
+**Falta:** Elton dispara em Actions; ler o log.
+
+---
+
+## Radar só nas pernas pendentes + alerta não confirmado + janela ideal (30/12/2026) — EM ESPERA, não aprovado
+
+Espera o resultado do teste acima: se a página pública servir, o próximo
+plano deve ser mais simples.
+
+**Achados que valem de qualquer forma** (80 runs, 20/11 a 30/12/2026):
+
+- Até o run de 30/12 00h19, nenhuma das 36 pernas pendentes de julho a
+  outubro/2027 tinha preço com menos de 48h.
+- Desde 17/12, só 14 de 126 blocos do radar (11%) trouxeram dados.
+- O radar vê preço num aeroporto e a confirmação pode usar o outro: 26 de 136
+  confirmações respondidas de preço do GIG vieram do SDU. Em 7 casos o radar viu
+  SDU e a confirmação foi no GIG.
+- O bloco que começa "hoje" falha entre 21h e 0h de Brasília: o `fli` compara
+  com a data UTC. Conta como resposta vazia.
+
+**Decisão do Elton (30/12/2026), alerta não confirmado:** preço do radar
+abaixo do teto e confirmação VAZIA → envia com "NÃO CONFIRMADO: confira no
+site antes de comprar", preço, horário em que o radar viu, aeroporto e link.
+Se a confirmação trouxer preço, vale ele (acima do teto, sem alerta). Só para
+preço do radar com menos de 24h. Não repete para a mesma perna, salvo se cair
+mais ou for confirmado, e não impede o alerta confirmado depois. **Não
+implementada.**

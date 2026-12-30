@@ -1,0 +1,55 @@
+name: Teste da página pública (Google Flights)
+
+# Disparo manual APENAS, e UMA vez (autorização do Elton, 30/12/2026: no
+# máximo 10 consultas ao Google; este workflow faz no máximo 8). Plano e
+# leitura do resultado: PLANO-ATIVO.md, "Teste da página pública".
+#
+# Nenhum secret: sem Supabase e sem Telegram, não há como gravar nem avisar.
+# Não usa requirements.txt e não toca o daily.yml. O log é público: os scripts
+# não registram cookies, HTML nem parâmetros de endereço do Google.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  testar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Trava de uso único: clicar de novo (run novo ou "Re-run") falha aqui,
+      # antes de instalar qualquer coisa e sem nenhuma consulta.
+      - name: Trava de uso único
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ "$RUN_NUMBER" != "1" ] || [ "$RUN_ATTEMPT" != "1" ]; then
+            echo "[teste] já executado uma vez; nenhuma consulta feita"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # Um ambiente por versão. Instalar os dois ANTES de consultar: erro de
+      # instalação não gasta consulta.
+      - name: Instalar as duas versões em ambientes separados
+        run: |
+          python -m venv "$RUNNER_TEMP/atual"
+          python -m venv "$RUNNER_TEMP/nova"
+          "$RUNNER_TEMP/atual/bin/pip" install "flights @ git+https://github.com/punitarani/fli.git@121d34fea056dc513258958c4262cb5a4cc033c1"
+          "$RUNNER_TEMP/nova/bin/pip" install "flights @ git+https://github.com/punitarani/fli.git@99693fa2a149452a564ae110541daa4bd117e2e0"
+
+      - name: Parte A, versão atual (até 2 consultas)
+        run: '"$RUNNER_TEMP/atual/bin/python" scripts/teste_pagina_publica/versao_atual.py'
+
+      # Só roda se a Parte A terminou sem parada.
+      - name: Parte B, v0.11.0 (até 6 consultas)
+        env:
+          FLI_SOCS_COOKIE: ""
+        run: '"$RUNNER_TEMP/nova/bin/python" scripts/teste_pagina_publica/versao_nova.py'
