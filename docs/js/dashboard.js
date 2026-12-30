@@ -5,7 +5,7 @@ import { buyingWindowAdvice } from './buying-window.js';
 import { weekendTags } from './holidays.js';
 import { legTravelDate, todaySaoPaulo } from './weekend-dates.js';
 import {
-  BUYING_CUTOFF_DATE, attachPrices, formatBrl, isBelowCeiling, loadPriceGrid, loadSearchState,
+  BUYING_CUTOFF_DATE, attachPrices, formatBrl, isBelowCeiling, lastRobotRun, loadPriceGrid, loadSearchState,
 } from './leg-price.js';
 
 const DEFAULT_SETTINGS = {
@@ -448,10 +448,7 @@ async function renderSaude(priceSource) {
     loadSearchState(supabase),
   ]);
 
-  const lastRun = lastRunRows && lastRunRows[0] ? new Date(lastRunRows[0].ran_at) : null;
-  const lastRunText = lastRun
-    ? lastRun.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })
-    : 'ainda não executou';
+  const lastRunText = lastRobotRun(lastRunRows?.[0]?.ran_at, search?.lastSweepAt) ?? 'ainda não executou';
 
   // priceSource null = a leitura de system_config falhou.
   const isOn = priceSource === 'serpapi';
@@ -472,9 +469,10 @@ async function renderSaude(priceSource) {
 
 // ---------- (g) Feriados / alta temporada ----------
 
-function renderFeriados(weekends) {
+function renderFeriados(weekends, today) {
   const section = document.getElementById('feriados-alta-temporada');
   const items = weekends
+    .filter((w) => w.outbound_date >= today)
     .map((w) => ({ weekend: w, tags: weekendTags(w) }))
     .filter((item) => item.tags.length)
     .sort((a, b) => a.weekend.outbound_date.localeCompare(b.weekend.outbound_date));
@@ -797,7 +795,7 @@ async function initPage(session) {
   renderOportunidades(allLegs);
   renderOrcamento(allWeekends);
   await renderSaude(priceSource);
-  renderFeriados(allWeekends);
+  renderFeriados(allWeekends, today);
   await renderLegacyRoutes(session);
 
   // Por último: todo bloco já está montado (as funções acima sobrescrevem

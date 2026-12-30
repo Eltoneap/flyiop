@@ -151,6 +151,7 @@ export function parseSearchState(value, now = new Date()) {
   }
   if (!state || typeof state !== 'object') return null;
   return {
+    lastSweepAt: state.last_sweep_at ?? null,
     lastSearch: state.last_sweep_at ? formatWhen(state.last_sweep_at, now) : null,
     // Falhou, ou há mais de 24h sem busca que desse certo.
     ok: !!state.last_success_at && state.last_success_at === state.last_sweep_at
@@ -173,6 +174,13 @@ export async function loadPriceGrid(supabase, weekends, today) {
     .in('flight_date', dates);
   if (error) console.error('Erro ao carregar os preços da SerpApi:', error);
   return data || [];
+}
+
+// Rodadas extras do dia não passam pela Travelpayouts: vale a mais recente entre
+// ela e a busca da SerpApi.
+export function lastRobotRun(travelpayoutsAt, sweepAt, now = new Date()) {
+  const times = [travelpayoutsAt, sweepAt].filter(Boolean).sort((a, b) => Date.parse(b) - Date.parse(a));
+  return times.length ? formatWhen(times[0], now) : null;
 }
 
 export async function loadSearchState(supabase) {

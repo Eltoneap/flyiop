@@ -1,6 +1,6 @@
 // Regras de docs/js/leg-price.js. Rodado por tests/test_leg_price.py, sem rede.
 import {
-  attachPrices, formatBrl, isBelowCeiling, parseSearchState, resolveLegPrice, updatedCounts,
+  attachPrices, formatBrl, isBelowCeiling, lastRobotRun, parseSearchState, resolveLegPrice, updatedCounts,
 } from '../docs/js/leg-price.js';
 
 const NOW = new Date('2026-12-30T18:00:00Z'); // 15h em Brasília
@@ -79,11 +79,15 @@ eq(isBelowCeiling(weekends[1].weekend_legs[0]), false, 'acima do teto');
 
 // Estado da busca.
 const state = (extra) => JSON.stringify({ month: '2026-12', queries: 8, last_sweep_at: hoursAgo(3), last_success_at: hoursAgo(3), ...extra });
-eq(parseSearchState(state(), NOW), { lastSearch: 'hoje, 12:00', ok: true, queries: 8, limit: 248 }, 'estado');
+eq(parseSearchState(state(), NOW), { lastSweepAt: hoursAgo(3), lastSearch: 'hoje, 12:00', ok: true, queries: 8, limit: 248 }, 'estado');
 eq(parseSearchState(state({ last_success_at: hoursAgo(15) }), NOW).ok, false, 'última busca falhou');
 eq(parseSearchState(state({ last_success_at: hoursAgo(25), last_sweep_at: hoursAgo(25) }), NOW).ok, false, 'busca parada');
 eq(parseSearchState(state({ month: '2026-11' }), NOW).queries, 0, 'mês virou');
 eq([parseSearchState('lixo'), parseSearchState('null')], [null, null], 'ilegível');
+
+// Última execução: a mais recente das duas, ou a que houver.
+eq([lastRobotRun(hoursAgo(14), hoursAgo(3), NOW), lastRobotRun(hoursAgo(1), hoursAgo(3), NOW)], ['hoje, 12:00', 'hoje, 14:00'], 'última execução');
+eq([lastRobotRun(hoursAgo(3), null, NOW), lastRobotRun(null, null, NOW)], ['hoje, 12:00', null], 'só uma fonte');
 
 eq([formatBrl(361), formatBrl('1234.5')], ['R$ 361,00', 'R$ 1.234,50'], 'reais');
 (globalThis.print ?? console.log)('OK');

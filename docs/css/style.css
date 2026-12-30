@@ -116,6 +116,10 @@ nav .brand {
   margin-right: 0.25em;
 }
 
+/* Sem isto o navegador usa o azul-escuro padrão, ilegível no tema escuro.
+   Links com classe própria (botões, listas) continuam com a cor deles. */
+main a { color: var(--primary); }
+
 main button.link {
   background: none;
   border: none;
