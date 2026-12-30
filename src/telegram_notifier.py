@@ -227,6 +227,8 @@ def build_weekend_alert_message(report: dict, decision: dict, who: str | None,
     if stops_label:
         date_part += f" · {stops_label}"
     lines.append(date_part)
+    if report.get("window"):  # só voo direto (main.py)
+        lines.append(f"⏳ {report['window']}")
 
     airport = report.get("airport")
     if airport:
@@ -289,6 +291,11 @@ def build_unconfirmed_alert_messages(items: list[dict]) -> list[str]:
     return messages
 
 
+def _brl(value: float) -> str:
+    """1234.5 -> 'R$ 1.234,50'"""
+    return "R$ " + f"{value:,.2f}".translate(str.maketrans(",.", ".,"))
+
+
 WEEKDAYS_BR = ("segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo")
 
 
@@ -296,10 +303,15 @@ def build_direct_alert_messages(items: list[dict]) -> list[str]:
     """Voo direto abaixo ou igual ao teto, visto pela SerpApi (30/12/2026).
     Uma mensagem por rodada, dividida só pelo tamanho que o Telegram aceita.
     `items`: saída de serpapi_check.direct_alert_items, com `who` em cada
-    usuário. Todos vêm da mesma varredura, por isso o horário sai uma vez."""
+    usuário. O horário sai uma vez, no topo: preços de buscas diferentes (uma
+    delas falhou num trecho) vão em mensagens separadas."""
     messages = []
-    for start in range(0, len(items), UNCONFIRMED_ITEMS_PER_MESSAGE):
-        chunk = items[start:start + UNCONFIRMED_ITEMS_PER_MESSAGE]
+    by_time: dict[str, list[dict]] = {}
+    for item in items:
+        by_time.setdefault(item["seen_at"], []).append(item)
+    chunks = [group[start:start + UNCONFIRMED_ITEMS_PER_MESSAGE]
+              for group in by_time.values() for start in range(0, len(group), UNCONFIRMED_ITEMS_PER_MESSAGE)]
+    for chunk in chunks:
         day, seen_time = _brt_datetime(chunk[0]["seen_at"]).split(" às ")
         today = _brt_datetime(datetime.now(timezone.utc).isoformat()).split(" às ")[0]
         seen = seen_time if day == today else f"{seen_time} de {day}"
@@ -309,9 +321,10 @@ def build_direct_alert_messages(items: list[dict]) -> list[str]:
             weekday = WEEKDAYS_BR[date.fromisoformat(item["date"]).weekday()]
             link = google_flights_link(item["origin"], item["destination"], item["date"])
             lines = [
-                f"<b>{direction} {weekday} {format_date_br(item['date'])}: R$ {item['price']:.2f}</b>",
+                f"<b>{direction} {weekday} {format_date_br(item['date'])}: {_brl(item['price'])}</b>",
                 "👤 " + " · ".join(f"{u['who']}: teto R$ {u['ceiling']:.0f}" for u in item["users"]),
                 f"📍 {item['airport']}",
+                f"⏳ {item['window']}",
             ]
             if item["suspicious"]:
                 lines.append("🔍 Muito abaixo da média: pode ser erro da fonte")
@@ -319,6 +332,32 @@ def build_direct_alert_messages(items: list[dict]) -> list[str]:
             parts.append("\n".join(lines))
         messages.append("\n\n".join(parts))
     return messages
+
+
+def build_window_notice_message(items: list[dict]) -> str:
+    """Avisos da janela de compra (window_notice.py), várias pernas numa
+    mensagem. Saem mesmo acima do teto."""
+    parts = ["🗓 <b>Janela de compra. Confira no site antes de comprar</b>"]
+    for item in items:
+        title = "🟢 ENTROU NA JANELA" if item["kind"] == "entry" else "⏰ ÚLTIMO AVISO"
+        direction = "Ida" if item["direction"] == "outbound" else "Volta"
+        weekday = WEEKDAYS_BR[date.fromisoformat(item["date"]).weekday()]
+        link = google_flights_link(item["origin"], item["destination"], item["date"])
+        ceilings = " · ".join(
+            f"{u['who']}: " + (f"teto R$ {float(u['ceiling']):.0f}" if u["ceiling"] is not None else "sem teto")
+            for u in item["users"]
+        )
+        parts.append("\n".join([
+            f"<b>{title}</b>",
+            f"<b>{direction} {weekday} {format_date_br(item['date'])} · {item['origin']}→{item['destination']}: "
+            f"{_brl(item['price'])}</b>",
+            f"🕐 voo direto, visto em {_brt_datetime(item['seen_at'])}",
+            f"📉 menor já visto: {_brl(item['lowest'])}",
+            f"👤 {ceilings}",
+            f"⏳ {item['window']}",
+            f'🔗 <a href="{link}">Google Flights</a>',
+        ]))
+    return "\n\n".join(parts)
 
 
 def build_serpapi_failure_message(reason: str, last_success_at: str | None) -> str:

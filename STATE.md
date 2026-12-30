@@ -6,8 +6,9 @@
 > radar só nas pernas pendentes em produção, em observação por 7 dias (até
 > 06/01/2027)**. SQL rodado em 30/12/2026. Medida "antes": 36 pendentes, 0 com
 > preço de menos de 24h, 0 com menos de 48h. Onde o texto abaixo descrever o
-> radar ou o lote de outro jeito, vale o `PLANO-ATIVO.md`. Fase 2 (janela
-> ideal) precisa estar no ar antes de 23/01/2027.
+> radar ou o lote de outro jeito, vale o `PLANO-ATIVO.md`. Fase 2 (avisos
+> da janela de compra) implementada e com SQL rodado, primeiro run ainda
+> não verificado; primeiro aviso esperado em 23/01/2027.
 > **SerpApi como fonte principal: confirmada em produção em 30/12/2026** (36 de
 > 36 pernas com preço, alerta recebido). O `fli` da Fase 1 vira reserva manual
 > (`price_source`). Detalhe no `PLANO-ATIVO.md`, "Nova fonte principal: SerpApi".

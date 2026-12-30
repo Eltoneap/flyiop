@@ -3,6 +3,7 @@ import time
 import traceback
 from datetime import date, datetime, timezone
 
+from buying_window import window_label
 from rules import (
     cooldown_blocks_alert,
     detect_trend,
@@ -73,8 +74,9 @@ from scrape_schedule import (
     record_primary_run,
     should_run_live_batch,
 )
-from serpapi_check import FRESH_HOURS, cheapest_direct, direct_alert_items, load_direct_grid
+from serpapi_check import cheapest_direct, direct_alert_items, latest_sweep_only, load_direct_grid
 from travelpayouts_client import get_prices_for_dates
+from window_notice import is_quiet_hour, send_window_notices, window_notice_items
 from weekends import (
     LEG_LOAD_DIAGNOSTICS,
     evaluate_unconfirmed_alert,
@@ -488,7 +490,7 @@ def travelpayouts_may_alert(report: dict, fresh_direct_leg_ids: set[str]) -> boo
 
 
 def load_fresh_direct_leg_ids(legs: list[dict], today: str) -> set[str]:
-    grid_by_key = _grid_index_with_swept_at(load_direct_grid(legs, hours=FRESH_HOURS))
+    grid_by_key = _grid_index_with_swept_at(load_direct_grid(legs))
     return {leg["id"] for leg in legs if cheapest_direct(leg, grid_by_key, today)}
 
 
@@ -604,18 +606,37 @@ def main() -> None:
     # do daily.yml, já consultou e gravou a grade. Aqui só se lê: preço de tela
     # da data que o site mostra, e alerta direto, sem confirmação do `fli`.
     direct_items: list[dict] = []
+    window_items: list[dict] = []
+    quiet = is_quiet_hour()
     if system_config.get("price_source") == SOURCE_SERPAPI:
         try:
             active_legs = get_active_legs()
-            direct_grid = load_direct_grid(active_legs)
+            direct_grid = latest_sweep_only(load_direct_grid(active_legs))
             write_radar_prices(resolve_radar_leg_prices(active_legs, direct_grid, date.fromisoformat(today)))
-            direct_items = direct_alert_items(
-                pending_legs(active_legs, buying_cutoff), direct_grid, system_config, settings_cache
-            )
-            print(f"[serpapi] {len(direct_items)} perna(s) com alerta de voo direto")
+            if quiet:
+                # Nada é enviado nem gravado em alert_log: a primeira rodada
+                # depois das 6h relê estes preços e avisa.
+                print("[serpapi] entre 22h e 6h de Brasília — alerta de voo direto fica para a manhã")
+            else:
+                direct_items = direct_alert_items(
+                    pending_legs(active_legs, buying_cutoff), direct_grid, system_config, settings_cache
+                )
+                print(f"[serpapi] {len(direct_items)} perna(s) com alerta de voo direto")
         except Exception:
             had_error = True
             print(f"[serpapi] ERRO na avaliação dos preços:\n{traceback.format_exc()}")
+        # Janela de compra: à parte, para um erro aqui não segurar o alerta de preço.
+        if quiet:
+            print("[janela] entre 22h e 6h de Brasília — nenhum aviso da janela de compra")
+        else:
+            try:
+                window_legs = pending_legs(get_active_legs(), buying_cutoff)
+                window_items = window_notice_items(
+                    window_legs, load_direct_grid(window_legs), system_config, settings_cache, today
+                )
+            except Exception:
+                had_error = True
+                print(f"[janela] ERRO na avaliação:\n{traceback.format_exc()}")
 
     # Radar de calendário — CONFIRMAÇÃO, ANTES do lote (30/12/2026): preço que o
     # radar viu abaixo do teto tem prioridade no saldo do dia. `radar_check.py`
@@ -711,7 +732,8 @@ def main() -> None:
     if any(wr["status"] == "error" for wr in weekend_reports):
         had_error = True
 
-    if not routes and not weekend_reports and not unconfirmed and not direct_items and not had_error:
+    if not routes and not weekend_reports and not unconfirmed and not direct_items \
+            and not window_items and not had_error:
         print("Nenhuma rota nem perna de fim de semana cadastrada.")
         return
 
@@ -786,6 +808,8 @@ def main() -> None:
     # alerta da Travelpayouts para a mesma perna.
     direct_alerted, direct_failed = send_direct_alerts(direct_items, settings_cache)
     had_error = had_error or direct_failed
+    if send_window_notices(window_items):
+        had_error = True
 
     to_alert = [wr for wr in weekend_reports if wr["status"] == "ok" and wr["should_alert"]]
     cache_legs = [wr["leg"] for wr in to_alert if wr.get("source") == "cache" and wr.get("transfers") == 0]
@@ -806,6 +830,8 @@ def main() -> None:
                   "com escala, ou a SerpApi tem preço de menos de 24h")
             continue
         comparison = build_package_comparison(wr, system_config)
+        if wr.get("transfers") == 0:
+            wr["window"] = window_label(wr["date"], today, system_config)
 
         # Perna SEM DONO (modo degradado: nenhum usuário em `settings`) —
         # caminho separado. `degraded_alert` não-None implica `per_user == []`.

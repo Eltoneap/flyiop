@@ -51,6 +51,10 @@ DEFAULT_SYSTEM_CONFIG = {
     "live_daily_query_budget": 24,  # confirmação do radar + lote ao vivo
     # Os tetos acima só valem com a fonte "fli", hoje reserva.
     "price_source": SOURCE_SERPAPI,
+    # Janela de compra, em dias antes do voo (sql/site_preco_novo_e_janela.sql).
+    "buying_window_start_days": 160,
+    "buying_window_last_notice_days": 90,
+    "buying_window_end_days": 60,
 }
 
 
@@ -114,7 +118,8 @@ def get_system_config() -> dict | None:
             "system_config?select=suspicious_below_avg_pct,fast_flights_enabled,"
             "fast_flights_daily_batch_size,weekend_buying_cutoff_date,"
             "radar_enabled,radar_precision_max_per_run,radar_daily_block_budget,"
-            "radar_blocks_per_round,live_daily_query_budget,price_source&limit=1"
+            "radar_blocks_per_round,live_daily_query_budget,price_source,"
+            "buying_window_start_days,buying_window_last_notice_days,buying_window_end_days&limit=1"
         ),
         headers=_headers(), timeout=30,
     )
@@ -760,6 +765,41 @@ def get_weekend_radar_grid_for_dates(dates: list[str], since_iso: str, source: s
     resp = requests.get(_url("weekend_radar_grid"), headers=_headers(), params=params, timeout=30)
     resp.raise_for_status()
     return resp.json()
+
+
+def get_lowest_serpapi_price(dates: list[str], direction: str) -> float | None:
+    """Menor preço que a SerpApi já viu para estas datas, GIG ou SDU, na
+    direção pedida. None se nunca viu."""
+    params = {
+        "flight_date": f"in.({','.join(dates)})", "source": f"eq.{SOURCE_SERPAPI}",
+        "destination" if direction == "outbound" else "origin": "eq.BSB",
+        "select": "price", "order": "price.asc", "limit": 1,
+    }
+    resp = requests.get(_url("weekend_radar_reading"), headers=_headers(), params=params, timeout=30)
+    resp.raise_for_status()
+    rows = resp.json()
+    return float(rows[0]["price"]) if rows else None
+
+
+def get_window_notices() -> list[dict]:
+    """Avisos da janela de compra já enviados: no máximo 2 por perna e usuário."""
+    resp = requests.get(_url("weekend_window_notice"), headers=_headers(),
+                        params={"select": "leg_id,user_id,kind"}, timeout=30)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def insert_window_notices(rows: list[dict]) -> None:
+    """Tudo ou nada: uma linha repetida recusa o lote inteiro."""
+    resp = requests.post(_url("weekend_window_notice"), headers=_headers(), json=rows, timeout=30)
+    resp.raise_for_status()
+
+
+def delete_window_notices(rows: list[dict]) -> None:
+    for row in rows:
+        params = {key: f"eq.{row[key]}" for key in ("leg_id", "user_id", "kind")}
+        resp = requests.delete(_url("weekend_window_notice"), headers=_headers(), params=params, timeout=30)
+        resp.raise_for_status()
 
 
 def insert_radar_precision_comparison(row: dict) -> None:

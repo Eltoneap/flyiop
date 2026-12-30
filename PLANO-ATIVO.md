@@ -2535,7 +2535,7 @@ citava "a partir de R$ 308" (diferença não explicada).
 484 aprovados e 9 pulados, também com a rede bloqueada; SQL e rollback num
 Postgres 16 local descartável. Nenhuma consulta real foi feita pelo código.
 
-### Site com o preço novo — implementado em 30/12/2026, aguardando SQL, commit e conferência no site
+### Site com o preço novo — implementado em 30/12/2026, SQL rodado, aguardando conferência no site
 
 - **Um preço atual por perna** (`docs/js/leg-price.js`), usado em número, cor,
   selo, filtros e Dashboard: SerpApi com menos de 24h, senão o mais recente de
@@ -2553,10 +2553,27 @@ Postgres 16 local descartável. Nenhuma consulta real foi feita pelo código.
   era só do `fli`.
 - **Travelpayouts:** prefere voo direto; com escala, grava preço mas não alerta. E
   não alerta perna com preço da SerpApi de menos de 24h.
-- **SQL:** `sql/site_preco_novo_e_janela.sql`, com o rollback comentado no fim.
+- **SQL:** `sql/site_preco_novo_e_janela.sql` rodado e conferido pelo Elton em
+  30/12/2026 (160/90/60, 0 e cinco true). Rollback comentado no fim do arquivo.
 
-### Fase 2 — janela ideal de compra (NÃO iniciada)
+### Fase 2 — avisos da janela de compra — implementada em 30/12/2026, SQL rodado, aguardando o primeiro run
 
-Números do Elton (30/12/2026): janela de **60 a 160 dias** antes do voo e
-**último aviso a 90 dias** do voo. Precisa estar no ar **antes de 23/01/2027**,
-quando a primeira perna pendente (02/07/2027) chega a 160 dias.
+Janela de **160 a 60 dias** antes do voo e **último aviso a 90**, em
+`system_config` (`buying_window_*`). Código em `src/window_notice.py`.
+
+- **Quando:** ENTRADA a 160 dias, ÚLTIMO AVISO a 90, uma vez de cada por perna e
+  usuário (`weekend_window_notice`). Já a 90 dias ou menos, só o último.
+- **Mesmo acima do teto.** Várias pernas numa mensagem (dividida a cada 8, pelo
+  limite do Telegram). Nada entre 22h e 6h de Brasília.
+- **O silêncio das 22h às 6h vale também para o alerta de teto da SerpApi**
+  (decisão do Elton, 30/12/2026): à noite nada é enviado nem gravado em
+  `alert_log`, e a primeira rodada depois das 6h avisa. O alerta passou a ler
+  preços de até 24h (antes, 10h), só da busca mais recente de cada trecho, para o
+  atraso do GitHub não perder a busca das 23h23. Se a rodada atrasada já fizer
+  busca nova, vale o preço novo. Travelpayouts não muda.
+- **Sem consulta nova:** usa o preço da SerpApi de menos de 24h. Sem ele, o aviso
+  espera a próxima rodada.
+- **Comprada ou dispensada** não recebe.
+- **Todo alerta de voo direto** (SerpApi e Travelpayouts) diz quantos dias faltam
+  e se está antes, dentro ou depois da janela.
+- **Primeiro aviso esperado:** 23/01/2027, ida de 02/07/2027 (160 dias).

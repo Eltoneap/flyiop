@@ -30,6 +30,7 @@ import serpapi_check  # noqa: E402
 import serpapi_client  # noqa: E402
 import supabase_client  # noqa: E402
 import telegram_notifier  # noqa: E402
+import window_notice  # noqa: E402
 
 FAKE_KEY = "chave-falsa+de/teste"  # com símbolos, para testar a forma codificada
 NOW = datetime(2026, 12, 30, 15, 0, tzinfo=timezone.utc)  # 12h em Brasília
@@ -448,7 +449,7 @@ class DirectAlertTest(unittest.TestCase):
         message, = telegram_notifier.build_direct_alert_messages([item])
         time_brt = (now - timedelta(hours=3)).strftime("%H:%M")
         for expected in (f"Voo direto, visto às {time_brt}. Confira no site antes de comprar",
-                         "Volta segunda 05/07/2027", "SDU", "R$ 240.00", "teto R$ 300", "google.com/travel/flights"):
+                         "Volta segunda 05/07/2027", "SDU", "R$ 240,00", "teto R$ 300", "antes da janela de compra (160 a 60", "google.com/travel/flights"):
             self.assertIn(expected, message)
 
     def test_message_from_yesterday_says_the_day(self):
@@ -464,7 +465,7 @@ class DirectAlertTest(unittest.TestCase):
         dates, since, source = mock_get.call_args.args
         self.assertEqual((dates, source), (["2027-07-04", "2027-07-05"], "serpapi"))
         age = datetime.now(timezone.utc) - datetime.fromisoformat(since)
-        self.assertAlmostEqual(age.total_seconds(), 10 * 3600, delta=5)
+        self.assertAlmostEqual(age.total_seconds(), 24 * 3600, delta=5)
 
 
 class DatabaseFiltersTest(unittest.TestCase):
@@ -510,6 +511,7 @@ class MainFlowTest(unittest.TestCase):
              patch("main.get_system_config", return_value=dict(CONFIG)), \
              patch("main.current_brt_date", return_value="2026-12-30"), \
              patch("serpapi_check.current_brt_date", return_value="2026-12-30"), \
+             patch("main.is_quiet_hour", return_value=False), \
              patch("main.get_weekend_scrape_state", return_value=dict(self.STATE)), \
              patch("main.set_weekend_scrape_state"), \
              patch("main.LEG_LOAD_DIAGNOSTICS", {"degraded_no_settings": False}), \
@@ -582,6 +584,135 @@ class MainFlowTest(unittest.TestCase):
         with self.assertRaises(SystemExit), patch("builtins.print"):
             self.run_main(grid_error=RuntimeError("500"))
         self.send.assert_not_called()
+
+
+class QuietNightTest(SweepCase):
+    """Busca das 23h23: nada à noite, alerta na primeira rodada depois das 6h.
+    Roda a varredura e o main.py de verdade, com banco e relógio simulados."""
+
+    NIGHT = datetime(2026, 12, 31, 2, 23, tzinfo=timezone.utc)  # 23h23 de 30/12 em Brasília
+
+    def setUp(self):
+        super().setUp()
+        self.alerts, self.messages = [], []
+
+    def brt(self, day, hour, minute):
+        return datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc) + timedelta(hours=3)
+
+    def main_round(self, now, cache_reports=()):
+        """main.py às `now`; devolve as mensagens desta rodada."""
+        FakeClock.current = now
+        today = (now - timedelta(hours=3)).date().isoformat()
+        before = len(self.messages)
+
+        def read_grid(dates, since, source):
+            latest = {}  # a grade guarda uma linha por trecho e data
+            for r in self.grid:
+                latest[r["origin"], r["destination"], r["flight_date"]] = r
+            return [r for r in latest.values() if r["flight_date"] in dates and r["source"] == source
+                    and datetime.fromisoformat(r["swept_at"]) >= datetime.fromisoformat(since)]
+
+        def last_alert(leg_id, _kind, user_id, source=None):
+            rows = [a for a in self.alerts if (a["leg_id"], a["user_id"]) == (leg_id, user_id)
+                    and source in (None, a["source"])]
+            return rows[-1] if rows else None
+
+        def log(leg_id, price, _reason, *, user_id, source=None, **_flags):
+            self.alerts.append({"leg_id": leg_id, "price": price, "user_id": user_id, "source": source,
+                                "sent_at": now.isoformat()})
+
+        quiet_now = window_notice.is_quiet_hour(now)
+        with patch("serpapi_check.datetime", FakeClock), patch("rules.datetime", FakeClock), \
+             patch("main.is_quiet_hour", return_value=quiet_now), \
+             patch("main.get_routes", return_value=[]), \
+             patch("main.get_all_settings", return_value=[{"user_id": "user-a", "display_name": "Elton"}]), \
+             patch("main.get_system_config", return_value=dict(CONFIG)), \
+             patch("main.current_brt_date", return_value=today), \
+             patch("serpapi_check.current_brt_date", return_value=today), \
+             patch("main.get_weekend_scrape_state", return_value=dict(MainFlowTest.STATE)), \
+             patch("main.set_weekend_scrape_state"), \
+             patch("main.LEG_LOAD_DIAGNOSTICS", {"degraded_no_settings": False}), \
+             patch("main.process_all_weekend_legs", return_value=list(cache_reports)), \
+             patch("main.get_active_legs", return_value=[OUT, BACK]), \
+             patch("main.update_weekend_leg"), \
+             patch("serpapi_check.get_weekend_radar_grid_for_dates", side_effect=read_grid), \
+             patch("serpapi_check.get_last_weekend_leg_alert", side_effect=last_alert), \
+             patch("serpapi_check.get_weekend_leg_price_history", return_value=[]), \
+             patch("main.insert_weekend_alert_log", side_effect=log), \
+             patch("main.send_message", side_effect=self.messages.append), \
+             contextlib.redirect_stdout(io.StringIO()):
+            main.main()
+        return self.messages[before:]
+
+    def night(self):
+        self.sweep(now=self.NIGHT, legs=[OUT, BACK])
+        self.assertTrue(self.grid)
+        self.assertEqual(self.main_round(self.NIGHT + timedelta(minutes=2)), [])
+        self.assertEqual(self.alerts, [])
+
+    def test_nothing_at_night_then_alerts_whatever_the_delay(self):
+        # 6h05 (rodada das 3h23 atrasada), na hora, e atrasos cada vez maiores.
+        # A partir das 9h23 a própria rodada já faz uma busca nova.
+        for hour, minute in ((6, 5), (7, 23), (9, 20), (9, 23), (12, 0), (15, 23), (21, 50)):
+            with self.subTest(f"{hour}h{minute:02}"):
+                self.setUp()
+                self.night()
+                now = self.brt(31, hour, minute)
+                self.sweep(now=now, legs=[OUT, BACK])
+                message, = self.main_round(now + timedelta(minutes=2))
+                self.assertIn("Ida sexta 02/07/2027", message)
+                self.assertIn("Volta domingo 04/07/2027", message)
+                self.assertEqual([a["leg_id"] for a in self.alerts], [OUT["id"], BACK["id"]])
+                self.assertEqual(self.main_round(now + timedelta(minutes=9)), [])  # uma vez só
+
+    def test_ten_hours_pass_between_the_sweep_step_and_main(self):
+        self.night()
+        self.assertEqual(self.sweep(now=self.brt(31, 9, 22), legs=[OUT, BACK]), [])  # faltava 1 minuto
+        message, = self.main_round(self.brt(31, 9, 25))
+        self.assertIn("visto às 23:23", message)
+
+    def test_night_price_still_alerts_when_the_morning_sweep_fails(self):
+        self.night()
+        self.sweep(answer=response({}, 500), now=self.brt(31, 14, 0), legs=[OUT, BACK])
+        self.assertEqual(len(self.main_round(self.brt(31, 14, 2))), 1)
+        self.assertEqual(len(self.alerts), 2)
+
+    def test_every_later_round_of_the_night_is_silent(self):
+        self.night()
+        for now in (self.brt(31, 3, 23), self.brt(31, 5, 59)):
+            self.assertEqual(self.main_round(now), [])
+        self.assertEqual(self.alerts, [])
+
+    def test_price_gone_or_risen_in_the_morning_sweep_does_not_alert(self):
+        self.night()
+        morning = self.brt(31, 11, 23)
+        self.sweep(answer=lambda q: every_day(q, price=900), now=morning, legs=[OUT, BACK])
+        self.assertEqual(self.main_round(morning + timedelta(minutes=2)), [])
+
+    def test_travelpayouts_alert_is_not_silenced(self):
+        report = {"leg": OUT, "status": "ok", "source": "cache", "should_alert": True, "price": 260.0,
+                  "transfers": 0, "degraded_alert": None, "direction": "outbound",
+                  "outbound_date": OUT["outbound_date"], "date": OUT["outbound_date"], "airport": "GIG",
+                  "per_user": [{"user_id": "user-a", "should_alert": True, "ceiling": 300.0, "reason": "",
+                                "is_ceiling_hit": True, "is_opportunity_hit": False}]}
+        self.assertEqual(len(self.main_round(self.NIGHT, [report])), 1)
+
+
+class LatestSweepTest(unittest.TestCase):
+    def test_newest_per_route(self):
+        old, new = NOW - timedelta(hours=12), NOW
+        rows = [grid_row("GIG", "BSB", "2027-07-02", 100, seen=old), grid_row("GIG", "BSB", "2027-07-09", 200, seen=new),
+                grid_row("SDU", "BSB", "2027-07-02", 300, seen=old)]
+        self.assertEqual([r["price"] for r in serpapi_check.latest_sweep_only(rows)], [200, 300])
+        self.assertEqual(serpapi_check.latest_sweep_only([]), [])
+
+    def test_different_times_go_in_different_messages(self):
+        item = {"direction": "outbound", "date": "2027-07-02", "price": 250.0, "origin": "GIG", "destination": "BSB",
+                "airport": "GIG", "suspicious": False, "window": "", "users": [{"who": "Elton", "ceiling": 300}]}
+        texts = telegram_notifier.build_direct_alert_messages([
+            {**item, "seen_at": "2026-12-30T15:00:00+00:00"}, {**item, "seen_at": "2026-12-31T02:23:00+00:00"}])
+        self.assertEqual(len(texts), 2)
+        self.assertIn("23:23", texts[1])
 
 
 if __name__ == "__main__":

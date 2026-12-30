@@ -26,6 +26,19 @@ A chave fica só no secret `SERPAPI_API_KEY` do GitHub. Se vazar, gere outra no
 painel da SerpApi e troque o secret; não muda código. No log do Actions,
 procure `[serpapi]`.
 
+## Janela de compra (avisos de 160 e 90 dias)
+
+Vale depois de `sql/site_preco_novo_e_janela.sql`. Dias antes do voo:
+```sql
+update system_config set buying_window_start_days = 160,
+  buying_window_last_notice_days = 90, buying_window_end_days = 60, updated_at = now();
+```
+Avisos já enviados (apagar uma linha faz o aviso sair de novo):
+```sql
+select * from weekend_window_notice order by sent_at desc;
+```
+No log do Actions, procure `[janela]`.
+
 ## Kill-switch (lote diário de consulta ao vivo — Google Flights)
 
 **Alerta de bloqueio no Telegram: normalmente não requer ação.** O sistema

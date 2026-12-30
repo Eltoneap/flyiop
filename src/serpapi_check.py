@@ -14,6 +14,7 @@ import os
 import sys
 from datetime import date, datetime, timedelta, timezone
 
+from buying_window import window_label
 from radar_check import (
     RADAR_WINDOW_DAYS,
     _grid_index_with_swept_at,
@@ -163,12 +164,24 @@ def run_sweep(system_config: dict) -> dict:
 FRESH_HOURS = 24  # mesmo prazo do site (docs/js/leg-price.js)
 
 
-def load_direct_grid(legs: list[dict], hours: int = SWEEP_INTERVAL_HOURS) -> list[dict]:
-    """Preços da última varredura, domingo e segunda das voltas incluídos. O
-    prazo padrão é o intervalo mínimo entre varreduras: nunca mistura duas."""
-    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+def load_direct_grid(legs: list[dict]) -> list[dict]:
+    """Preços da SerpApi de menos de 24h, domingo e segunda das voltas incluídos."""
+    since = datetime.now(timezone.utc) - timedelta(hours=FRESH_HOURS)
     dates = [d for leg in legs for _, d in date_candidates(leg)]
     return get_weekend_radar_grid_for_dates(dates, since.isoformat(), SOURCE_SERPAPI)
+
+
+def latest_sweep_only(grid: list[dict]) -> list[dict]:
+    """De cada trecho, só a busca mais recente: data que sumiu nela não alerta
+    com o preço da anterior. Por trecho, e não por horário, porque a busca das
+    23h23 só é avisada depois das 6h, e o atraso do GitHub não tem limite fixo;
+    se a busca da manhã falhar num trecho, vale nele a da noite."""
+    newest: dict[tuple[str, str], str] = {}
+    for row in grid:
+        route = (row["origin"], row["destination"])
+        if route not in newest or _parse(row["swept_at"]) > _parse(newest[route]):
+            newest[route] = row["swept_at"]
+    return [row for row in grid if row["swept_at"] == newest[row["origin"], row["destination"]]]
 
 
 def cheapest_direct(leg: dict, grid_by_key: dict, today: str) -> dict | None:
@@ -215,7 +228,7 @@ def direct_alert_items(legs: list[dict], grid: list[dict], system_config: dict,
             users.append({"user_id": user_id, "ceiling": float(ceiling)})
         if users:
             history = [float(h["price"]) for h in get_weekend_leg_price_history(leg["id"], days=90)]
-            items.append({**best, "users": users,
+            items.append({**best, "users": users, "window": window_label(best["date"], today, system_config),
                           "suspicious": is_suspicious_price(best["price"], history, threshold)})
     return items
 
