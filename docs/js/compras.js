@@ -280,6 +280,9 @@ function renderLegRow(leg, weekend) {
       <label class="leg-confirm-label">Hora
         <input type="time" class="leg-confirm-time leg-confirm-input leg-confirm-input--time">
       </label>
+      <label class="leg-confirm-label">pago R$ (opcional)
+        <input type="number" step="0.01" min="0" placeholder="ex: 245.90" class="leg-confirm-paid leg-confirm-input">
+      </label>
       <div class="leg-confirm-actions">
         <button type="button" class="small leg-confirm-save">Confirmar compra</button>
         <button type="button" class="small leg-confirm-cancel">Cancelar</button>
@@ -473,6 +476,7 @@ function renderLegRow(leg, weekend) {
     const airlineInput = row.querySelector('.leg-confirm-airline');
     const dateInput = row.querySelector('.leg-confirm-date');
     const timeInput = row.querySelector('.leg-confirm-time');
+    const paidInput = row.querySelector('.leg-confirm-paid');
     const confirmHint = row.querySelector('.leg-row-confirm .leg-confirm-hint');
     const confirmSaveBtn = row.querySelector('.leg-confirm-save');
     const confirmCancelBtn = row.querySelector('.leg-confirm-cancel');
@@ -498,6 +502,8 @@ function renderLegRow(leg, weekend) {
       snapshot?.purchased_airport ?? leg.price.best?.airport ?? null,
       () => {},
     );
+    // Valor de uma compra desfeita volta à vista. Nunca o preço monitorado.
+    paidInput.value = leg.paid_price ?? '';
 
     markBoughtBtn.addEventListener('click', () => {
       markBoughtBtn.style.display = 'none';
@@ -517,12 +523,15 @@ function renderLegRow(leg, weekend) {
         return;
       }
       confirmHint.style.display = 'none';
+      if (!paidInput.reportValidity()) return; // valor digitado errado não passa por vazio
       const error = await updateLegState(leg.id, {
         status: 'purchased',
         purchased_at: new Date().toISOString(),
         purchased_airline: airlineInput.value.trim() || null,
         purchased_airport: getSelectedAirport(),
         purchased_departure_time: composeDepartureTimestamp(purchasedDate, purchasedTime),
+        // Vazio: a coluna nem vai, e um valor já gravado fica.
+        ...(paidInput.value === '' ? {} : { paid_price: Number(paidInput.value) }),
       });
       if (error) {
         alert('Erro ao marcar como comprada: ' + error.message);

@@ -2621,3 +2621,8 @@ sobre domingo e segunda.
   `docs/js/flights-link.js`, com os mesmos três exemplos nos testes dos dois lados.
 - Alerta da Travelpayouts usa o link filtrado só se o voo é direto e, na ida, a
   partir das 15h. Rotas flexíveis e alerta não confirmado seguem com o link antigo.
+
+### Valor pago junto com a compra (01/01/2027, implementado; ainda não conferido em produção)
+
+- "Marcar como comprada" tem o campo opcional "pago R$", gravado na mesma operação.
+  Vazio, não mexe num valor já gravado. Sem SQL.

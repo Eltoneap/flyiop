@@ -1035,6 +1035,7 @@ button.small.dirty {
 .leg-confirm-input--date { width: 130px; }
 .leg-flight-input--time,
 .leg-confirm-input--time { width: 90px; }
+.leg-confirm-paid { width: 90px; }
 
 .leg-airport-btn {
   padding: 5px 10px;
