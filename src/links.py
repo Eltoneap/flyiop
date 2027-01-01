@@ -1,3 +1,4 @@
+import base64
 from urllib.parse import quote
 
 
@@ -33,3 +34,22 @@ def google_flights_link(origin: str, destination: str, depart_date: str,
     else:
         query += " one way"
     return f"https://www.google.com/travel/flights?q={quote(query)}&hl=pt-BR&gl=BR"
+
+
+def google_flights_direct_link(origin: str, destination: str, depart_date: str) -> str:
+    """Busca do Google Flights já filtrada (01/01/2027): só ida, 1 adulto,
+    econômica, só voo direto; para Brasília, partida das 15h à meia-noite. O
+    formato não é documentado pelo Google: os bytes vieram do Elton, e os testes
+    os fixam aqui e em docs/js/flights-link.js. O robô só monta o link."""
+    from weekends import BSB, OUTBOUND_FROM_HOUR  # aqui por causa do import circular (rules)
+
+    def airport(field: int, code: str) -> bytes:
+        return bytes([field, 7, 0x08, 1, 0x12, 3]) + code.encode("ascii")
+
+    hours = bytes([0x40, OUTBOUND_FROM_HOUR, 0x48, 23, 0x50, 0, 0x58, 23]) if destination == BSB else b""
+    leg = (b"\x12\x0a" + depart_date.encode("ascii") + b"\x28\x00" + hours
+           + airport(0x6A, origin) + airport(0x72, destination))
+    search = (bytes.fromhex("081c10021a") + bytes([len(leg)]) + leg
+              + bytes.fromhex("40014801700182010b08ffffffffffffffffff01980102"))
+    tfs = base64.urlsafe_b64encode(search).decode("ascii").rstrip("=")
+    return f"https://www.google.com/travel/flights/search?tfs={tfs}&hl=pt-BR&gl=BR&curr=BRL"

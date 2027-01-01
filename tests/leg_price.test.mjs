@@ -2,6 +2,7 @@
 import {
   attachPrices, countWithoutPaid, formatBrl, isBelowCeiling, lastRobotRun, parseSearchState, resolveLegPrice, updatedCounts,
 } from '../docs/js/leg-price.js';
+import { googleFlightsDirectLink } from '../docs/js/flights-link.js';
 import { legTravelDate } from '../docs/js/weekend-dates.js';
 
 const NOW = new Date('2026-12-30T18:00:00Z'); // 15h em Brasília
@@ -114,4 +115,23 @@ eq([lastRobotRun(hoursAgo(14), hoursAgo(3), NOW), lastRobotRun(hoursAgo(1), hour
 eq([lastRobotRun(hoursAgo(3), null, NOW), lastRobotRun(null, null, NOW)], ['hoje, 12:00', null], 'só uma fonte');
 
 eq([formatBrl(361), formatBrl('1234.5')], ['R$ 361,00', 'R$ 1.234,50'], 'reais');
+// Link filtrado: os mesmos três exemplos de tests/test_links.py. O motor do
+// macOS não tem o btoa que todo navegador tem.
+globalThis.btoa ??= (text) => {
+  const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const bits = [...text].map((c) => c.charCodeAt(0).toString(2).padStart(8, '0')).join('');
+  const out = bits.match(/.{1,6}/g).map((b) => abc[parseInt(b.padEnd(6, '0'), 2)]).join('');
+  return out.padEnd(Math.ceil(out.length / 4) * 4, '=');
+};
+for (const [route, tfs] of [
+  [['GIG', 'BSB', '2027-07-02'],
+    'CBwQAhooEgoyMDI3LTA3LTAyKABAD0gXUABYF2oHCAESA0dJR3IHCAESA0JTQkABSAFwAYIBCwj___________8BmAEC'],
+  [['SDU', 'BSB', '2027-07-02'],
+    'CBwQAhooEgoyMDI3LTA3LTAyKABAD0gXUABYF2oHCAESA1NEVXIHCAESA0JTQkABSAFwAYIBCwj___________8BmAEC'],
+  [['BSB', 'GIG', '2027-07-04'],
+    'CBwQAhogEgoyMDI3LTA3LTA0KABqBwgBEgNCU0JyBwgBEgNHSUdAAUgBcAGCAQsI____________AZgBAg'],
+]) {
+  eq(googleFlightsDirectLink(...route), `https://www.google.com/travel/flights/search?tfs=${tfs}&hl=pt-BR&gl=BR&curr=BRL`, route.join(' '));
+}
+
 (globalThis.print ?? console.log)('OK');

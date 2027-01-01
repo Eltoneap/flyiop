@@ -482,7 +482,7 @@ class DirectAlertTest(unittest.TestCase):
         message, = telegram_notifier.build_direct_alert_messages([item])
         time_brt = (now - timedelta(hours=3)).strftime("%H:%M")
         for expected in (f"Voo direto, visto às {time_brt}. Confira no site antes de comprar",
-                         "Volta domingo 04/07/2027", "SDU", "R$ 240,00", "teto R$ 300", "antes da janela de compra (160 a 60", "google.com/travel/flights"):
+                         "Volta domingo 04/07/2027", "SDU", "R$ 240,00", "teto R$ 300", "antes da janela de compra (160 a 60", "google.com/travel/flights/search?tfs="):
             self.assertIn(expected, message)
 
     def test_message_from_yesterday_says_the_day(self):

@@ -104,7 +104,7 @@ class MessageTest(unittest.TestCase):
         for part in ("ENTROU NA JANELA", "Ida sexta 02/07/2027 · GIG→BSB: R$ 361,00", "visto em 23/01 às 07:23",
                      "menor já visto: R$ 289,90", "Elton: teto R$ 300 · Gustavo: sem teto",
                      "faltam 160 dias · dentro da janela de compra (160 a 60 dias antes do voo)",
-                     "https://www.google.com/travel/flights"):
+                     "https://www.google.com/travel/flights/search?tfs="):
             self.assertIn(part, text)
         self.assertEqual(len(found), 1)  # a volta só chega a 160 dias depois
         both = items([leg(), leg("return")], before(150))

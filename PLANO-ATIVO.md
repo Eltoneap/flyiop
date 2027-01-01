@@ -2611,3 +2611,13 @@ sobre domingo e segunda.
   chave `weekly_summary_state`, e é gravado antes do envio; se o Telegram falhar,
   é desfeito e a próxima rodada de segunda tenta de novo. Substitui "o resumo de
   segunda pode chegar de madrugada". Sem SQL.
+
+### Link filtrado do Google Flights (01/01/2027, implementado; ainda não conferido em produção)
+
+- Alertas de voo direto, aviso da janela e botão "Ver/comprar" abrem a busca já
+  filtrada: só ida, 1 adulto, econômica, só voo direto; na ida, das 15h à
+  meia-noite. Formato não documentado pelo Google: se ele mudar, o link quebra.
+- Código em `src/links.py` (`google_flights_direct_link`) e
+  `docs/js/flights-link.js`, com os mesmos três exemplos nos testes dos dois lados.
+- Alerta da Travelpayouts usa o link filtrado só se o voo é direto e, na ida, a
+  partir das 15h. Rotas flexíveis e alerta não confirmado seguem com o link antigo.

@@ -11,7 +11,7 @@ import { todaySaoPaulo } from './weekend-dates.js';
 // Primeiro fim de semana de compra real (decisão de 28/07/2026).
 export const BUYING_CUTOFF_DATE = '2027-01-29';
 const REACH_DAYS = 305; // RADAR_WINDOW_DAYS em src/radar_check.py
-const OUTBOUND_FROM_HOUR = 15; // mesmo valor de src/weekends.py
+export const OUTBOUND_FROM_HOUR = 15; // mesmo valor de src/weekends.py
 const FRESH_MS = 24 * 3600000;
 const SERPAPI_MONTHLY_LIMIT = 248; // mesmo valor de src/serpapi_check.py
 

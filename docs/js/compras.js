@@ -1,6 +1,7 @@
 import { supabase } from './supabase-client.js';
 import { requireAuth, wireLogout } from './auth-guard.js';
 import { weekendTags } from './holidays.js';
+import { googleFlightsDirectLink } from './flights-link.js';
 import { isWeekendPast, legTravelDate, todaySaoPaulo } from './weekend-dates.js';
 import {
   attachPrices, countWithoutPaid, formatBrl, isBelowCeiling, loadPriceGrid, loadSearchState, searchDate, updatedCounts,
@@ -147,19 +148,9 @@ function formatSharedFlight(row) {
   return `👥 ${label} já comprou · ${bits.join(' · ')}`;
 }
 
-// Mesma lógica de src/links.py:google_flights_link, adaptada pra one-way
-// (as pernas de fim de semana são buscadas separadas, nunca ida-e-volta).
-// "one way" no texto é obrigatório: sem isso o Google Flights assume
-// ida-e-volta por padrão e mostra preço combinado, não o preço da perna
-// (confirmado em teste real 24/07/2026).
-function googleFlightsLink(origin, destination, isoDate) {
-  const query = `Flights from ${origin} to ${destination} on ${isoDate} one way`;
-  return `https://www.google.com/travel/flights?q=${encodeURIComponent(query)}&hl=pt-BR&gl=BR`;
-}
-
 function legDayLink(leg, date, airport) {
   return leg.direction === 'outbound'
-    ? googleFlightsLink(airport, 'BSB', date) : googleFlightsLink('BSB', airport, date);
+    ? googleFlightsDirectLink(airport, 'BSB', date) : googleFlightsDirectLink('BSB', airport, date);
 }
 
 function legStatusBadge(leg) {

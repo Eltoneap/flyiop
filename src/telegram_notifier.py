@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 import requests
 
 from buying_window import buying_window_days, is_domestic
-from links import aviasales_link, google_flights_link
+from links import aviasales_link, google_flights_direct_link, google_flights_link
 
 
 def send_message(text: str) -> None:
@@ -245,10 +245,13 @@ def build_weekend_alert_message(report: dict, decision: dict, who: str | None,
             lines.append(f"💰 Avulso (2 pernas): R$ {avulso:.2f} — pacote indisponível agora")
 
     if airport:
-        if direction == "outbound":
-            gf, av = google_flights_link(airport, "BSB", leg_date), aviasales_link(airport, "BSB", leg_date)
-        else:
-            gf, av = google_flights_link("BSB", airport, leg_date), aviasales_link("BSB", airport, leg_date)
+        from weekends import is_catchable  # aqui por causa do import circular (rules)
+
+        route = (airport, "BSB", leg_date) if direction == "outbound" else ("BSB", airport, leg_date)
+        # O link filtrado só serve se o voo do alerta aparece nele: direto e, na
+        # ida, a partir das 15h.
+        shown = report.get("transfers") == 0 and is_catchable(direction, report.get("departure_time"))
+        gf, av = (google_flights_direct_link if shown else google_flights_link)(*route), aviasales_link(*route)
         lines.append(f'🔗 <a href="{gf}">Google Flights</a> · <a href="{av}">conferência de preço (em USD)</a>')
 
     return "\n".join(lines)
@@ -319,7 +322,7 @@ def build_direct_alert_messages(items: list[dict]) -> list[str]:
         for item in chunk:
             direction = "Ida" if item["direction"] == "outbound" else "Volta"
             weekday = WEEKDAYS_BR[date.fromisoformat(item["date"]).weekday()]
-            link = google_flights_link(item["origin"], item["destination"], item["date"])
+            link = google_flights_direct_link(item["origin"], item["destination"], item["date"])
             lines = [
                 f"<b>{direction} {weekday} {format_date_br(item['date'])}: {_brl(item['price'])}</b>",
                 "👤 " + " · ".join(f"{u['who']}: teto R$ {u['ceiling']:.0f}" for u in item["users"]),
@@ -344,7 +347,7 @@ def build_window_notice_message(items: list[dict]) -> str:
         title = "🟢 ENTROU NA JANELA" if item["kind"] == "entry" else "⏰ ÚLTIMO AVISO"
         direction = "Ida" if item["direction"] == "outbound" else "Volta"
         weekday = WEEKDAYS_BR[date.fromisoformat(item["date"]).weekday()]
-        link = google_flights_link(item["origin"], item["destination"], item["date"])
+        link = google_flights_direct_link(item["origin"], item["destination"], item["date"])
         ceilings = " · ".join(
             f"{u['who']}: " + (f"teto R$ {float(u['ceiling']):.0f}" if u["ceiling"] is not None else "sem teto")
             for u in item["users"]
